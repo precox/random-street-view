@@ -1,80 +1,80 @@
 # Random Street View
 
-Автопостер для Telegram-канала [@random_street_view](https://t.me/random_street_view). Каждый день он публикует до четырёх фотографий с улиц и дорог с английской подписью, датой съёмки, авторством и ссылкой на маршрут. Название места и короткий контекст берутся из метаданных снимка и карты.
+An automated publisher for the Telegram channel [@random_street_view](https://t.me/random_street_view). It posts up to four street and roadside photos a day, each with an English caption, capture date, photo credit, and a link to the original route. The place name and short caption use photo metadata and map data.
 
-## Как работает автопостинг
+## How posting works
 
-1. Таймер systemd запускает Python-процесс раз в минуту. При первом запуске за день он выбирает два случайных времени между 12:00 и 14:00 МСК и ещё два между 18:00 и 21:00 МСК, затем сохраняет их в SQLite.
-2. Когда наступает время публикации, бот ищет подходящий кадр в KartaView или Panoramax. Если первый источник недоступен или не дал кадра, бот пробует второй. История исключает повторы кадров и даёт маршрутам паузу в семь дней.
-3. Бот отправляет фотографию через Telegram Bot API и сохраняет ID сообщения. Если Telegram не подтвердил результат отправки, слот требует сверки в канале перед повтором.
+1. A systemd timer runs the publisher every minute. On its first run each day, it picks two random times between 12:00 and 14:00 Moscow time and two between 18:00 and 21:00, then saves them in SQLite.
+2. When a slot is due, the publisher looks for an eligible image in KartaView or Panoramax. If the first source is unavailable or has no eligible image, it tries the other. The publication history prevents duplicate images and keeps each route out of rotation for seven days.
+3. The publisher sends the photo through the Telegram Bot API and records the message ID. If Telegram does not confirm the result, check the channel before retrying.
 
-**Keep exploring** открывает исходный кадр в каталоге, **View on map** показывает точные координаты. К посту также можно добавить ссылку на панораму Google Street View поблизости. [Эксплуатация и подключение](OPERATIONS.md)
+**Keep exploring** opens the original image, and **View on map** shows the exact coordinates. A post may also link to a Google Street View panorama nearby. [Operations guide](OPERATIONS.md)
 
-## Как проверить локально
+## Local checks
 
-Нужен Python 3.12. Предпросмотр скачивает открытый кадр и печатает подпись с кнопками. Для него не нужен токен Telegram.
+Use Python 3.12. The preview downloads one openly licensed image and prints its caption and buttons. A preview needs no Telegram token.
 
 ```sh
 python3 -B poster.py preview --source kartaview --output /tmp/street-preview.jpg
 python3.12 ci/check.py
 ```
 
-Изменения проходят через GitHub PR с проверкой Python 3.12. [Разработка и деплой](OPERATIONS.md#разработка-и-деплой)
+Submit changes through a GitHub pull request with a passing Python 3.12 check. [Development and deployment](OPERATIONS.md#development-and-deployment)
 
-## Стартовый набор канала
+## Channel launch assets
 
-[Аватарка](avatar.png) · [Промпт ImageGen](avatar-prompt.txt)
+[Channel avatar](avatar.png) · [Image generation prompt](avatar-prompt.txt)
 
-### Описание канала
+### Channel description
 
-> Случайные уличные кадры со всего мира. Один снимок, одно место и пара секунд, чтобы оглядеться.
+> Random street views from around the world. One photo, one place, and a few seconds to look around.
 
-### Первый пост для закрепа
+### Pinned introduction
 
-> Я давно хотел завести канал, где можно на пару секунд оказаться на незнакомой улице. Вот он.
+> I've wanted a channel where you could spend a few seconds on an unfamiliar street. Here it is.
 >
-> Здесь будут перекрёстки, дворы, рынки и дороги, на которые мы вряд ли свернули бы сами. В каждом посте — один снимок. Место и источник оставлю под кадром, если захочется задержаться.
+> Expect intersections, courtyards, markets, and roads you might never think to take. Each post has a single photo. The location and source are below it if you'd like to stay a little longer.
 
-### Четыре фотопоста для ручной публикации
+### Four photos for manual posting
 
-Прикрепи JPG и скопируй текст под ним в подпись целиком, вместе со ссылками.
+Attach the JPG and copy the full caption below it, including the links.
 
-#### Токио
+#### Tokyo
 
 [01-tokyo.jpg](photos/01-tokyo.jpg)
 
-> 📍 Сэтагая, Токио, Япония · 2024
+> 📍 Setagaya, Tokyo, Japan · 2024
 >
-> Солнце уже на балконах, а тротуар и стройка ещё в тени.
+> The sun has reached the balconies, while the pavement and the construction site are still in shade.
 >
-> Фото — Syced. [Источник](https://commons.wikimedia.org/wiki/File:Street_views_in_Setagaya-ku.jpg) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) · [На карте](https://www.openstreetmap.org/?mlat=35.633042&mlon=139.661264#map=19/35.633042/139.661264)
+> Photo by Syced. [Source](https://commons.wikimedia.org/wiki/File:Street_views_in_Setagaya-ku.jpg) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) · [View on map](https://www.openstreetmap.org/?mlat=35.633042&mlon=139.661264#map=19/35.633042/139.661264)
 
-#### Лиссабон
+#### Lisbon
 
 [02-lisbon.jpg](photos/02-lisbon.jpg)
 
-> 📍 Алфама, Лиссабон, Португалия · 2007
+> 📍 Alfama, Lisbon, Portugal · 2007
 >
-> Черепица, лес антенн и полоска солнца за углом.
+> Roof tiles, a cluster of antennas, and a strip of sunlight around the corner.
 >
-> Фото — Harshil Shah. [Источник](https://commons.wikimedia.org/wiki/File:Lisboa_-_Alfama_street_(1260001837).jpg) · [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/) · [На карте](https://www.openstreetmap.org/?mlat=38.711232&mlon=-9.129467#map=19/38.711232/-9.129467)
+> Photo by Harshil Shah. [Source](https://commons.wikimedia.org/wiki/File:Lisboa_-_Alfama_street_(1260001837).jpg) · [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/) · [View on map](https://www.openstreetmap.org/?mlat=38.711232&mlon=-9.129467#map=19/38.711232/-9.129467)
 
-#### Дакар
+#### Dakar
 
 [03-dakar.jpg](photos/03-dakar.jpg)
 
-> 📍 Дакар, Сенегал
+> 📍 Dakar, Senegal
 >
-> На ковре у стены — целая флотилия деревянных фигурок. Край тротуара остаётся прохожим.
+> A whole fleet of wooden figures sits on a rug against the wall, leaving the edge of the pavement clear for passers-by.
 >
-> Фото — Leon Petrosyan. [Источник](https://commons.wikimedia.org/wiki/File:Senegal.jpg) · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)
+> Photo by Leon Petrosyan. [Source](https://commons.wikimedia.org/wiki/File:Senegal.jpg) · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)
 
-#### Вальпараисо
+#### Valparaíso
 
 [04-valparaiso.jpg](photos/04-valparaiso.jpg)
 
-> 📍 Вальпараисо, Чили · архивный кадр
+> 📍 Valparaíso, Chile · archival photo
 >
-> Человек в шляпе пересекает улицу. Вдали вниз по склону тянется ряд фонарей.
+> A person in a hat crosses the street. A line of streetlights follows the slope downhill in the distance.
 >
-> Фото — Bureau of Public Roads, Национальный архив США. [Источник и статус общественного достояния в США](https://commons.wikimedia.org/wiki/File:Chile_-_34671_-_Street_scene_in_Valparaiso.jpg#Licensing)
+> Photo by the Bureau of Public Roads, U.S. National Archives. [Source and public domain status in the United States](https://commons.wikimedia.org/wiki/File:Chile_-_34671_-_Street_scene_in_Valparaiso.jpg#Licensing)
