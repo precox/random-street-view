@@ -1,0 +1,14 @@
+[Unit]
+Description=Random Street View publisher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=random-street-view
+Environment=STREET_VIEW_STATE_DIR=/var/lib/random-street-view
+EnvironmentFile=/etc/random-street-view.env
+WorkingDirectory=/opt/random-street-view
+ExecStart=/usr/bin/python3 -B /opt/random-street-view/poster.py tick
+TimeoutStartSec=6min

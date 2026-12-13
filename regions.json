@@ -1,0 +1,56 @@
+[
+  {
+    "key": "paris",
+    "title": "Париж, Франция",
+    "origin": "https://panoramax.openstreetmap.fr",
+    "bbox": [2.30, 48.82, 2.40, 48.89]
+  },
+  {
+    "key": "lyon",
+    "title": "Лион, Франция",
+    "origin": "https://panoramax.openstreetmap.fr",
+    "bbox": [4.80, 45.72, 4.88, 45.80]
+  },
+  {
+    "key": "brussels",
+    "title": "Брюссель, Бельгия",
+    "origin": "https://panoramax.openstreetmap.fr",
+    "bbox": [4.32, 50.81, 4.41, 50.88]
+  },
+  {
+    "key": "madrid",
+    "title": "Мадрид, Испания",
+    "origin": "https://panoramax.openstreetmap.es",
+    "bbox": [-3.75, 40.37, -3.64, 40.46]
+  },
+  {
+    "key": "barcelona",
+    "title": "Барселона, Испания",
+    "origin": "https://panoramax.openstreetmap.es",
+    "bbox": [2.12, 41.36, 2.21, 41.43]
+  },
+  {
+    "key": "zagreb",
+    "title": "Загреб, Хорватия",
+    "origin": "https://panoramax.osm-hr.org",
+    "bbox": [15.92, 45.77, 16.04, 45.84]
+  },
+  {
+    "key": "split",
+    "title": "Сплит, Хорватия",
+    "origin": "https://panoramax.osm-hr.org",
+    "bbox": [16.41, 43.49, 16.48, 43.53]
+  },
+  {
+    "key": "taipei",
+    "title": "Тайбэй, Тайвань",
+    "origin": "https://panoramax.osm.tw",
+    "bbox": [121.48, 25.00, 121.58, 25.08]
+  },
+  {
+    "key": "freetown",
+    "title": "Фритаун, Сьерра-Леоне",
+    "origin": "https://panoramax.koenhabets.nl",
+    "bbox": [-13.31, 8.42, -13.18, 8.51]
+  }
+]

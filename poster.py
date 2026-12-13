@@ -1,0 +1,280 @@
+import argparse
+import fcntl
+import json
+import logging
+import os
+import random
+import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime, time, timedelta
+from html import escape
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from kartaview import choose_kartaview
+from street_sources import LICENSES, SourceError, choose_panoramax, google_street_view, load_regions
+
+
+LOG = logging.getLogger(__name__)
+MOSCOW = ZoneInfo("Europe/Moscow")
+ROOT = Path(__file__).resolve().parent
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS slots (
+    channel TEXT NOT NULL,
+    day TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'planned',
+    frame_id TEXT,
+    sequence TEXT,
+    region TEXT,
+    message_id INTEGER,
+    PRIMARY KEY (channel, day)
+);
+CREATE INDEX IF NOT EXISTS slots_frame ON slots (channel, frame_id);
+"""
+
+
+class TelegramError(Exception):
+    def __init__(self, status=None, retry_after=0):
+        self.status = status
+        self.retry_after = retry_after
+        super().__init__(f"Telegram HTTP {status}" if status else "Telegram delivery result unknown")
+
+
+def telegram(token, method, fields, photo=None):
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    if photo is None:
+        body = json.dumps(fields).encode()
+        content_type = "application/json"
+    else:
+        boundary = uuid4().hex
+        parts = [
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+            for key, value in fields.items()
+        ]
+        parts.extend([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="street.jpg"\r\n'
+            "Content-Type: image/jpeg\r\n\r\n".encode(),
+            photo,
+            f"\r\n--{boundary}--\r\n".encode(),
+        ])
+        body = b"".join(parts)
+        content_type = f"multipart/form-data; boundary={boundary}"
+    request = Request(url, data=body, headers={"Content-Type": content_type}, method="POST")
+    try:
+        response = urlopen(request, timeout=25)
+    except HTTPError as exc:
+        response = exc
+    except (OSError, HTTPException):
+        raise TelegramError() from None
+    with response:
+        status = response.code
+        try:
+            payload = json.loads(response.read(256_000))
+        except (OSError, HTTPException, ValueError):
+            raise TelegramError(status if 400 <= status < 500 else None) from None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        retry_after = 0
+        if status == 429 and isinstance(payload, dict) and isinstance(payload.get("parameters"), dict):
+            retry_after = payload["parameters"].get("retry_after", 0)
+        raise TelegramError(status if 400 <= status < 500 else None, retry_after)
+    return payload.get("result")
+
+
+def check_telegram(token, channel):
+    chat = telegram(token, "getChat", {"chat_id": channel})
+    if chat["type"] != "channel":
+        raise ValueError("STREET_VIEW_CHAT_ID must refer to a Telegram channel")
+    bot = telegram(token, "getMe", {})
+    member = telegram(token, "getChatMember", {"chat_id": chat["id"], "user_id": bot["id"]})
+    if member.get("status") != "administrator" or member.get("can_post_messages") is not True:
+        raise ValueError("Add the bot as a channel administrator with permission to post")
+    return {"chat_id": chat["id"], "title": chat["title"], "bot": bot["username"]}
+
+
+def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None):
+    rng = rng or random.SystemRandom()
+    providers = {
+        "kartaview": lambda: choose_kartaview(blocked, recent_regions, rng),
+        "panoramax": lambda: choose_panoramax(regions, blocked, recent_regions, rng),
+    }
+    if source:
+        return providers[source]()
+    order = ("kartaview", "panoramax") if rng.random() < 0.75 else ("panoramax", "kartaview")
+    for name in order:
+        try:
+            return providers[name]()
+        except SourceError as exc:
+            LOG.warning("%s: %s", name, exc)
+    raise SourceError("No unused, openly licensed street frame found")
+
+
+def post_fields(frame, google_key):
+    license_name, license_url = LICENSES[frame.license_id]
+    caption = (
+        f"📍 <b>{escape(frame.title)}</b> · {frame.date}\n\n"
+        f'Фото — {escape(frame.author)} / <a href="{escape(frame.viewer, quote=True)}">'
+        f'{escape(frame.source_credit)}</a> · '
+        f'<a href="{escape(license_url, quote=True)}">{license_name}</a>'
+    )
+    buttons = [[{"text": "Продолжить прогулку", "url": frame.viewer}]]
+    google_url = google_street_view(frame, google_key)
+    if google_url:
+        buttons.append([{"text": "Google Street View поблизости", "url": google_url}])
+    return {
+        "caption": caption,
+        "parse_mode": "HTML",
+        "reply_markup": json.dumps({"inline_keyboard": buttons}, ensure_ascii=False),
+    }
+
+
+def publish_due(db, channel, token, regions, google_key, clock=None):
+    clock = clock or (lambda: datetime.now(MOSCOW))
+    now = clock()
+    day = now.date().isoformat()
+    midnight = datetime.combine(now.date(), time.min, tzinfo=MOSCOW)
+    current_minute = now.hour * 60 + now.minute
+    with db:
+        interrupted = db.execute("UPDATE slots SET status = 'uncertain' WHERE status = 'sending'").rowcount
+        slot = db.execute("SELECT due_at, retry_at, status FROM slots WHERE channel = ? AND day = ?",
+                          (channel, day)).fetchone()
+        if slot is None:
+            minute = random.randrange(current_minute, 24 * 60)
+            due_at = int(midnight.timestamp()) + minute * 60
+            db.execute("INSERT INTO slots (channel, day, due_at) VALUES (?, ?, ?)", (channel, day, due_at))
+            slot = (due_at, 0, "planned")
+            LOG.info("Scheduled %s at %s", day, datetime.fromtimestamp(due_at, MOSCOW).isoformat())
+    if interrupted:
+        LOG.error("%s interrupted slot(s) marked uncertain. Check the channel before sending manually.", interrupted)
+    due_at, retry_at, status = slot
+    if status != "planned" or now.timestamp() < max(due_at, retry_at):
+        return
+
+    active = "status IN ('sent', 'uncertain')"
+    recent_regions = {
+        row[0] for row in db.execute(
+            f"SELECT region FROM slots WHERE channel = ? AND {active} ORDER BY day DESC LIMIT 2", (channel,)
+        )
+    }
+    recent_sequences = {
+        row[0] for row in db.execute(
+            f"SELECT sequence FROM slots WHERE channel = ? AND {active} AND day >= ?",
+            (channel, (now.date() - timedelta(days=7)).isoformat()),
+        )
+    }
+
+    def blocked(frame):
+        if frame.sequence in recent_sequences:
+            return True
+        return db.execute(
+            f"SELECT 1 FROM slots WHERE channel = ? AND frame_id = ? AND {active}",
+            (channel, frame.id),
+        ).fetchone() is not None
+
+    def postpone(seconds):
+        with db:
+            db.execute(
+                "UPDATE slots SET status = 'planned', retry_at = ? WHERE channel = ? AND day = ?",
+                (int(clock().timestamp()) + seconds, channel, day),
+            )
+
+    try:
+        frame, image = choose_frame(regions, blocked, recent_regions)
+    except SourceError as exc:
+        postpone(600)
+        LOG.warning("%s: %s. Another attempt in 10 minutes.", day, exc)
+        return
+    fields = post_fields(frame, google_key)
+    if clock().date() != now.date():
+        LOG.info("Slot %s expired during image preparation", day)
+        return
+
+    # Persist the send attempt before crossing the Telegram boundary.
+    with db:
+        db.execute(
+            "UPDATE slots SET status = 'sending', frame_id = ?, sequence = ?, region = ? WHERE channel = ? AND day = ?",
+            (frame.id, frame.sequence, frame.region_key, channel, day),
+        )
+    try:
+        result = telegram(token, "sendPhoto", {"chat_id": channel, **fields}, photo=image)
+        if not isinstance(result, dict) or not isinstance(result.get("message_id"), int):
+            raise TelegramError()
+    except TelegramError as exc:
+        if exc.status == 429:
+            delay = exc.retry_after if type(exc.retry_after) is int else 0
+            postpone(max(60, delay))
+            LOG.warning("%s: Telegram rate limit. Retry scheduled.", day)
+            return
+        status = "failed" if exc.status else "uncertain"
+        with db:
+            db.execute("UPDATE slots SET status = ? WHERE channel = ? AND day = ?", (status, channel, day))
+        LOG.error("%s: %s (%s). Check the channel and service logs.", day, status, exc)
+        return
+    with db:
+        db.execute(
+            "UPDATE slots SET status = 'sent', message_id = ? WHERE channel = ? AND day = ?",
+            (result["message_id"], channel, day),
+        )
+    LOG.info("Published %s as Telegram message %s", frame.id, result["message_id"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Случайная улица")
+    commands = parser.add_subparsers(dest="command", required=True)
+    preview = commands.add_parser("preview", help="Download one sample without sending it")
+    preview.add_argument("--region")
+    preview.add_argument("--source", choices=("panoramax", "kartaview"))
+    preview.add_argument("--output", type=Path, default=Path("preview.jpg"))
+    commands.add_parser("check-telegram", help="Check the channel and bot permissions without posting")
+    commands.add_parser("tick", help="Publish the current daily slot if due")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    token = os.environ.get("STREET_VIEW_BOT_TOKEN", "").strip()
+    channel = os.environ.get("STREET_VIEW_CHAT_ID", "").strip()
+    google_key = os.environ.get("GOOGLE_STREET_VIEW_API_KEY", "").strip()
+    try:
+        if args.command == "preview":
+            regions = load_regions(ROOT / "regions.json")
+            if args.region:
+                if args.source == "kartaview":
+                    parser.error("--region selects a Panoramax region")
+                regions = [region for region in regions if region.key == args.region]
+                if not regions:
+                    parser.error(f"unknown region: {args.region}")
+            source = "panoramax" if args.region else args.source
+            frame, image = choose_frame(regions, lambda frame: False, set(), source=source)
+            with args.output.open("xb") as output:
+                output.write(image)
+            print(json.dumps(post_fields(frame, google_key), indent=2, ensure_ascii=False))
+            return
+        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not channel:
+            parser.error("Set STREET_VIEW_BOT_TOKEN and STREET_VIEW_CHAT_ID")
+        if args.command == "check-telegram":
+            print(json.dumps(check_telegram(token, channel), ensure_ascii=False))
+            return
+        if not re.fullmatch(r"-100[0-9]+", channel):
+            parser.error("Use the numeric channel ID from check-telegram for tick")
+        regions = load_regions(ROOT / "regions.json")
+        state = Path(os.environ.get("STREET_VIEW_STATE_DIR", ROOT / "state"))
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (state / "poster.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            with closing(sqlite3.connect(state / "poster.sqlite3")) as db:
+                db.executescript(SCHEMA)
+                publish_due(db, channel, token, regions, google_key)
+    except (OSError, ValueError, SourceError, TelegramError, sqlite3.Error) as exc:
+        LOG.error("%s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
