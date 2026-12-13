@@ -16,8 +16,10 @@
 
 ```sh
 python3 -B poster.py preview --source kartaview --output /tmp/street-preview.jpg
-python3 -B -m unittest -v
+python3.12 ci/check.py
 ```
+
+Изменения проходят через GitHub PR с проверкой Python 3.12. [Разработка и деплой](OPERATIONS.md#разработка-и-деплой)
 
 ## Стартовый набор канала
 

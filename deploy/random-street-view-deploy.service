@@ -1,0 +1,13 @@
+[Unit]
+Description=Install verified Random Street View release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/random-street-view-deploy.py
+TimeoutStartSec=5min
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/random-street-view /etc/systemd/system
