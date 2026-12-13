@@ -7,7 +7,7 @@ import random
 import re
 import sqlite3
 from contextlib import closing
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from html import escape
 from http.client import HTTPException
 from pathlib import Path
@@ -17,12 +17,20 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from kartaview import choose_kartaview
-from street_sources import LICENSES, SourceError, choose_panoramax, google_street_view, load_regions
+from street_sources import (
+    LICENSES, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, choose_panoramax,
+    google_street_view, load_regions, reverse_place,
+)
 
 
 LOG = logging.getLogger(__name__)
 MOSCOW = ZoneInfo("Europe/Moscow")
 ROOT = Path(__file__).resolve().parent
+MONTHS = (
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December",
+)
+DIRECTIONS = ("north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS slots (
     channel TEXT NOT NULL,
@@ -37,6 +45,14 @@ CREATE TABLE IF NOT EXISTS slots (
     PRIMARY KEY (channel, day)
 );
 CREATE INDEX IF NOT EXISTS slots_frame ON slots (channel, frame_id);
+CREATE TABLE IF NOT EXISTS place_cache (
+    endpoint TEXT NOT NULL,
+    coordinates TEXT NOT NULL,
+    title TEXT NOT NULL,
+    context TEXT NOT NULL,
+    PRIMARY KEY (endpoint, coordinates)
+);
+CREATE TABLE IF NOT EXISTS place_lookup_days (day TEXT PRIMARY KEY);
 """
 
 
@@ -115,26 +131,60 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None):
     raise SourceError("No unused, openly licensed street frame found")
 
 
-def post_fields(frame, google_key):
+def place_for_publication(db, frame, endpoint, day):
+    if not endpoint:
+        return None
+    key = (endpoint, frame.coordinates)
+    cached = db.execute(
+        "SELECT title, context FROM place_cache WHERE endpoint = ? AND coordinates = ?", key,
+    ).fetchone()
+    if cached is not None:
+        return Place(*cached)
+    # Commit the daily request allowance first, so a failed send or service restart cannot repeat it.
+    with db:
+        claimed = db.execute("INSERT OR IGNORE INTO place_lookup_days (day) VALUES (?)", (day,)).rowcount
+    if not claimed:
+        return None
+    place = reverse_place(frame, endpoint)
+    if place is not None:
+        with db:
+            db.execute("INSERT OR REPLACE INTO place_cache VALUES (?, ?, ?, ?)", (*key, place.title, place.context))
+    return place
+
+
+def post_fields(frame, google_key, place=None):
     license_name, license_url = LICENSES[frame.license_id]
-    caption = (
-        f"📍 <b>{escape(frame.title)}</b> · {frame.date}\n\n"
-        f'Фото — {escape(frame.author)} / <a href="{escape(frame.viewer, quote=True)}">'
-        f'{escape(frame.source_credit)}</a> · '
-        f'<a href="{escape(license_url, quote=True)}">{license_name}</a>'
+    parts = [f"📍 <b>{escape(place.title if place else frame.title)}</b>"]
+    context = [place.context] if place and place.context else []
+    if frame.heading is not None:
+        direction = DIRECTIONS[int((frame.heading + 22.5) // 45) % len(DIRECTIONS)]
+        context.append(f"Camera facing {direction}.")
+    if context:
+        parts.append(escape(" ".join(context)))
+    recorded = date.fromisoformat(frame.date)
+    photo_credit = (
+        f'{recorded.day} {MONTHS[recorded.month - 1]} {recorded.year}\n'
+        f'Photo by {escape(frame.author)} / <a href="{escape(frame.viewer, quote=True)}">'
+        f'{escape(frame.source_credit)}</a> · <a href="{license_url}">{license_name}</a>'
     )
-    buttons = [[{"text": "Продолжить прогулку", "url": frame.viewer}]]
+    if place:
+        photo_credit += f'\nPlace data © <a href="{OSM_CREDIT}">OpenStreetMap contributors</a>'
+    parts.append(photo_credit)
+    buttons = [[
+        {"text": "Keep exploring", "url": frame.viewer},
+        {"text": "View on map", "url": frame.map_url},
+    ]]
     google_url = google_street_view(frame, google_key)
     if google_url:
-        buttons.append([{"text": "Google Street View поблизости", "url": google_url}])
+        buttons.append([{"text": "Nearby on Google Street View", "url": google_url}])
     return {
-        "caption": caption,
+        "caption": "\n\n".join(parts),
         "parse_mode": "HTML",
         "reply_markup": json.dumps({"inline_keyboard": buttons}, ensure_ascii=False),
     }
 
 
-def publish_due(db, channel, token, regions, google_key, clock=None):
+def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_url=""):
     clock = clock or (lambda: datetime.now(MOSCOW))
     now = clock()
     day = now.date().isoformat()
@@ -190,7 +240,8 @@ def publish_due(db, channel, token, regions, google_key, clock=None):
         postpone(600)
         LOG.warning("%s: %s. Another attempt in 10 minutes.", day, exc)
         return
-    fields = post_fields(frame, google_key)
+    place = place_for_publication(db, frame, photon_url, day)
+    fields = post_fields(frame, google_key, place)
     if clock().date() != now.date():
         LOG.info("Slot %s expired during image preparation", day)
         return
@@ -225,7 +276,7 @@ def publish_due(db, channel, token, regions, google_key, clock=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Случайная улица")
+    parser = argparse.ArgumentParser(description="Random Street View")
     commands = parser.add_subparsers(dest="command", required=True)
     preview = commands.add_parser("preview", help="Download one sample without sending it")
     preview.add_argument("--region")
@@ -238,6 +289,7 @@ def main():
     token = os.environ.get("STREET_VIEW_BOT_TOKEN", "").strip()
     channel = os.environ.get("STREET_VIEW_CHAT_ID", "").strip()
     google_key = os.environ.get("GOOGLE_STREET_VIEW_API_KEY", "").strip()
+    photon_url = os.environ.get("STREET_VIEW_PHOTON_URL", PHOTON_REVERSE).strip()
     try:
         if args.command == "preview":
             regions = load_regions(ROOT / "regions.json")
@@ -251,7 +303,8 @@ def main():
             frame, image = choose_frame(regions, lambda frame: False, set(), source=source)
             with args.output.open("xb") as output:
                 output.write(image)
-            print(json.dumps(post_fields(frame, google_key), indent=2, ensure_ascii=False))
+            place = reverse_place(frame, photon_url) if photon_url else None
+            print(json.dumps(post_fields(frame, google_key, place), indent=2, ensure_ascii=False))
             return
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not channel:
             parser.error("Set STREET_VIEW_BOT_TOKEN and STREET_VIEW_CHAT_ID")
@@ -270,7 +323,7 @@ def main():
                 return
             with closing(sqlite3.connect(state / "poster.sqlite3")) as db:
                 db.executescript(SCHEMA)
-                publish_due(db, channel, token, regions, google_key)
+                publish_due(db, channel, token, regions, google_key, photon_url=photon_url)
     except (OSError, ValueError, SourceError, TelegramError, sqlite3.Error) as exc:
         LOG.error("%s", exc)
         return 1

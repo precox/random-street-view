@@ -2,6 +2,7 @@ import io
 import json
 import sqlite3
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta
 from email import policy
 from email.parser import BytesParser
@@ -12,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import kartaview
 import poster
 import street_sources
-from street_sources import Frame, Region, SourceError, SourceRateLimited
+from street_sources import Frame, Place, Region, SourceError, SourceRateLimited
 
 
 REGION = Region("sample", "Тест <город>", "https://panoramax.example", (4, 45, 5, 46))
@@ -121,6 +122,27 @@ class SchedulerTests(unittest.TestCase):
             self.tick()
         self.send.assert_not_called()
 
+    def test_caption_lookup_failure_does_not_block_a_post(self):
+        self.due()
+        with patch("poster.reverse_place", return_value=None) as lookup:
+            poster.publish_due(
+                self.db, CHANNEL, "fixture", [REGION], "", clock=lambda: self.now,
+                photon_url=street_sources.PHOTON_REVERSE,
+            )
+        lookup.assert_called_once_with(FRAME, street_sources.PHOTON_REVERSE)
+        self.assertEqual(self.slot()[1:], ("sent", 42))
+        self.assertIn("Photo by A &amp; B", self.send.call_args.args[2]["caption"])
+
+    def test_place_cache_reuses_results_and_limits_daily_requests(self):
+        place = Place("Ballari, Karnataka, India", "Taken near Ballary Ring Road.")
+        different_point = replace(FRAME, latitude=45.2)
+        endpoint = street_sources.PHOTON_REVERSE
+        with patch("poster.reverse_place", return_value=place) as lookup:
+            self.assertEqual(poster.place_for_publication(self.db, FRAME, endpoint, self.day), place)
+            self.assertIsNone(poster.place_for_publication(self.db, different_point, endpoint, self.day))
+            self.assertEqual(poster.place_for_publication(self.db, FRAME, endpoint, "2026-12-14"), place)
+        lookup.assert_called_once_with(FRAME, endpoint)
+
 
 class IntegrationTests(unittest.TestCase):
     def test_only_licensed_flat_frames_with_neighbor_are_eligible(self):
@@ -137,6 +159,8 @@ class IntegrationTests(unittest.TestCase):
             },
         }
         self.assertEqual(street_sources.read_frame(item, REGION), FRAME)
+        item["properties"]["view:azimuth"] = 350
+        self.assertEqual(street_sources.read_frame(item, REGION).heading, 350)
         self.assertIsNone(street_sources.read_frame({**item, "links": []}, REGION))
         self.assertIsNone(street_sources.read_frame({**item, "assets_templates": {"tiles": {}}}, REGION))
         item["properties"]["license"] = "proprietary"
@@ -172,6 +196,45 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("A &amp; B", parts["caption"].decode())
         self.assertEqual(json.loads(parts["reply_markup"])["inline_keyboard"][0][0]["url"], FRAME.viewer)
 
+    def test_metadata_caption_is_english_and_has_separate_credits(self):
+        frame = replace(FRAME, heading=127.6, date="2020-10-25")
+        place = Place("Ballari, Karnataka, India", "Taken near A & B Road.")
+        fields = poster.post_fields(frame, "", place)
+        self.assertIn("📍 <b>Ballari, Karnataka, India</b>", fields["caption"])
+        self.assertIn("Taken near A &amp; B Road. Camera facing southeast.", fields["caption"])
+        self.assertIn("25 October 2020\nPhoto by A &amp; B", fields["caption"])
+        self.assertIn("OpenStreetMap contributors", fields["caption"])
+        keyboard = json.loads(fields["reply_markup"])["inline_keyboard"]
+        self.assertEqual(keyboard[0][1]["text"], "View on map")
+        self.assertEqual(parse_qs(urlsplit(keyboard[0][1]["url"]).query)["mlat"], ["45.1000000"])
+        self.assertNotIn("OpenStreetMap contributors", poster.post_fields(FRAME, "")["caption"])
+
+    def test_reverse_place_adds_only_a_nearby_street(self):
+        feature = {
+            "properties": {
+                "type": "street", "osm_key": "highway", "name": "Ballary Ring Road",
+                "city": "Ballari", "state": "Karnataka", "country": "India",
+            },
+            "geometry": {"type": "Point", "coordinates": [4.1, 45.1001]},
+        }
+        with patch("street_sources.fetch_json", return_value={"features": [feature]}) as request:
+            place = street_sources.reverse_place(FRAME, street_sources.PHOTON_REVERSE)
+            self.assertEqual(place, Place("Ballari, Karnataka, India", "Taken near Ballary Ring Road."))
+            params = parse_qs(urlsplit(request.call_args.args[0]).query)
+            self.assertEqual(params["lang"], ["en"])
+            feature["geometry"]["coordinates"] = [4.1, 45.105]
+            self.assertEqual(
+                street_sources.reverse_place(FRAME, street_sources.PHOTON_REVERSE),
+                Place("Ballari, Karnataka, India"),
+            )
+
+    def test_reverse_place_handles_missing_or_unavailable_data(self):
+        with patch("street_sources.fetch_json", return_value={"features": [None]}):
+            self.assertIsNone(street_sources.reverse_place(FRAME, street_sources.PHOTON_REVERSE))
+        with patch("street_sources.fetch_json", side_effect=SourceRateLimited("fixture")):
+            with self.assertLogs("street_sources", "WARNING"):
+                self.assertIsNone(street_sources.reverse_place(FRAME, street_sources.PHOTON_REVERSE))
+
     def test_panoramax_is_used_when_kartaview_is_unavailable(self):
         with (
             patch("poster.choose_kartaview", side_effect=SourceError("network down")) as global_source,
@@ -203,14 +266,17 @@ class KartaViewTests(unittest.TestCase):
             "status": "active", "visibility": "public", "projection": "PLANE",
             "autoImgProcessingStatus": "FINISHED", "autoImgProcessingResult": "BLURRED",
             "lat": "-6.19", "lng": "106.85", "shotDate": "2021-10-12 02:40:00",
+            "heading": "127.6",
             "sequence": {"countActivePhotos": "9"}, "user": {"username": "contributor"},
             "imageProcUrl": "https://cdn.kartaview.org/pr:sharp/example",
         }
         frame = kartaview.read_frame(item, point, sector)
         self.assertEqual(frame.id, "kartaview:1234")
         self.assertEqual(frame.sequence, "kartaview:456")
+        self.assertEqual(frame.heading, 127.6)
         self.assertEqual(frame.viewer, "https://kartaview.org/details/456/2")
         self.assertIn("© Grab and KartaView Contributors", poster.post_fields(frame, "")["caption"])
+        self.assertIsNone(kartaview.read_frame({**item, "heading": 999}, point, sector).heading)
         for change in (
             {"projection": "SPHERE"}, {"visibility": "private"},
             {"autoImgProcessingResult": "FAILED"},
