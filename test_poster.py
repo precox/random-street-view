@@ -98,6 +98,32 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.slot()[1], "expired")
         self.send.assert_not_called()
 
+    def test_telegram_rate_limit_delays_following_slots_after_restart(self):
+        self.now = self.now.replace(hour=12, minute=40)
+        self.send.side_effect = poster.TelegramError(429, 3600)
+        with patch("poster.random.randrange", side_effect=[760, 795, 1080, 1185]):
+            with self.assertLogs("poster", "WARNING"):
+                self.tick()
+        self.assertEqual(self.slot(1)[1], "expired")
+
+        restarted_db = sqlite3.connect(":memory:")
+        self.addCleanup(restarted_db.close)
+        self.db.backup(restarted_db)
+        self.db = restarted_db
+        self.send.reset_mock(side_effect=True)
+        self.select.reset_mock()
+        for minute in (15, 39):
+            self.now = self.now.replace(hour=13, minute=minute)
+            self.tick()
+        self.select.assert_not_called()
+        self.send.assert_not_called()
+        self.assertEqual(self.slot(2)[1], "planned")
+
+        self.now = self.now.replace(minute=40)
+        self.tick()
+        self.send.assert_called_once()
+        self.assertEqual(self.slot(2)[1:], ("sent", 42))
+
     def test_launch_can_send_after_hours_and_is_idempotent(self):
         self.now = self.now.replace(hour=22)
         self.tick(launch=True)

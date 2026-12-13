@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from html import escape
 from http.client import HTTPException
+from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -68,6 +69,10 @@ CREATE TABLE IF NOT EXISTS publication_slots (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS publication_launch ON publication_slots (channel) WHERE slot = 0;
 CREATE INDEX IF NOT EXISTS publication_frames ON publication_slots (channel, frame_id);
+CREATE TABLE IF NOT EXISTS telegram_cooldowns (
+    channel TEXT PRIMARY KEY,
+    retry_at INTEGER NOT NULL
+);
 CREATE VIEW IF NOT EXISTS publication_history AS
     SELECT channel, day, due_at, status, frame_id, sequence, region FROM slots
     UNION ALL
@@ -268,7 +273,9 @@ def next_slot(db, channel, now, launch):
     return db.execute(
         "SELECT day, slot, expires_at FROM publication_slots "
         "WHERE channel = ? AND day = ? AND status = 'planned' AND due_at <= ? AND retry_at <= ? "
-        "ORDER BY slot LIMIT 1", (channel, day, now_at, now_at),
+        "AND NOT EXISTS (SELECT 1 FROM telegram_cooldowns "
+        "WHERE channel = publication_slots.channel AND retry_at > ?) "
+        "ORDER BY slot LIMIT 1", (channel, day, now_at, now_at, now_at),
     ).fetchone()
 
 
@@ -301,14 +308,20 @@ def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_u
             (channel, frame.id),
         ).fetchone() is not None
 
-    def postpone(seconds):
-        retry_at = int(clock().timestamp()) + seconds
+    def postpone(seconds, *, telegram_cooldown=False):
+        retry_at = ceil(clock().timestamp()) + seconds
         status = "planned" if retry_at < window_end else "expired"
         with db:
             db.execute(
                 "UPDATE publication_slots SET status = ?, retry_at = ? WHERE channel = ? AND day = ? AND slot = ?",
                 (status, retry_at, *slot_key),
             )
+            if telegram_cooldown:
+                db.execute(
+                    "INSERT INTO telegram_cooldowns (channel, retry_at) VALUES (?, ?) "
+                    "ON CONFLICT(channel) DO UPDATE SET retry_at = MAX(retry_at, excluded.retry_at)",
+                    (channel, retry_at),
+                )
         return "Retry scheduled." if status == "planned" else "Retry falls outside the publication window."
 
     try:
@@ -340,7 +353,7 @@ def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_u
     except TelegramError as exc:
         if exc.status == 429:
             delay = exc.retry_after if type(exc.retry_after) is int else 0
-            LOG.warning("%s: Telegram rate limit. %s", day, postpone(max(60, delay)))
+            LOG.warning("%s: Telegram rate limit. %s", day, postpone(max(60, delay), telegram_cooldown=True))
             return
         status = "failed" if exc.status else "uncertain"
         with db:
