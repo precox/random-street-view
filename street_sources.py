@@ -12,13 +12,15 @@ from uuid import UUID
 
 
 LOG = logging.getLogger(__name__)
-USER_AGENT = "RandomStreetView/1.0"
+USER_AGENT = "RandomStreetView/1.0 (+https://github.com/precox/random-street-view)"
 LICENSES = {
     "CC-BY-SA-4.0": ("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/"),
 }
 GOOGLE_MAPS_PANO = "https://www.google.com/maps/@?"
 GOOGLE_METADATA = "https://maps.googleapis.com/maps/api/streetview/metadata?"
 IMAGE_LIMIT = 9_500_000
+PHOTON_REVERSE = "https://photon.komoot.io/reverse"
+OSM_CREDIT = "https://www.openstreetmap.org/copyright"
 
 
 class SourceError(Exception):
@@ -51,10 +53,24 @@ class Frame:
     viewer: str
     image_url: str
     source_credit: str = "Panoramax"
+    heading: float | None = None
 
     @property
     def coordinates(self):
         return f"{self.latitude:.7f},{self.longitude:.7f}"
+
+    @property
+    def map_url(self):
+        return (
+            f"https://www.openstreetmap.org/?mlat={self.latitude:.7f}&mlon={self.longitude:.7f}"
+            f"#map=17/{self.latitude:.7f}/{self.longitude:.7f}"
+        )
+
+
+@dataclass(frozen=True)
+class Place:
+    title: str
+    context: str = ""
 
 
 def fetch(url, *, limit):
@@ -117,6 +133,79 @@ def distance_meters(left, right):
     return 12_742_000 * math.asin(min(1, math.sqrt(a)))
 
 
+def camera_heading(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        degrees = float(value)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= degrees <= 360:
+        return degrees % 360
+    return None
+
+
+def place_name(value):
+    if isinstance(value, str):
+        name = " ".join(value.split())
+        if 0 < len(name) <= 64 and name.isprintable():
+            return name
+    return ""
+
+
+def named_street(feature, properties, frame):
+    if properties.get("type") != "street" or properties.get("osm_key") != "highway":
+        return ""
+    try:
+        street_point = point(feature["geometry"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return ""
+    if distance_meters((frame.longitude, frame.latitude), street_point) <= 100:
+        return place_name(properties.get("name"))
+    return ""
+
+
+def reverse_place(frame, endpoint):
+    params = urlencode({
+        "lat": f"{frame.latitude:.7f}", "lon": f"{frame.longitude:.7f}",
+        "lang": "en", "limit": 1, "radius": 1,
+        "layer": ["street", "locality", "district", "city", "county", "state", "country"],
+    }, doseq=True)
+    try:
+        features = fetch_json(f"{endpoint}?{params}").get("features")
+    except (SourceError, ValueError):
+        LOG.warning("Reverse geocoding unavailable")
+        return None
+    if not isinstance(features, list) or not features or not isinstance(features[0], dict):
+        return None
+    feature = features[0]
+    properties = feature.get("properties")
+    if not isinstance(properties, dict):
+        return None
+    place_type = properties.get("type")
+    name = place_name(properties.get("name"))
+    city = place_name(properties.get("city"))
+    district = place_name(properties.get("district"))
+    if place_type in ("locality", "district", "city"):
+        city = city or name
+    state = place_name(properties.get("state")) or (name if place_type == "state" else "")
+    country = place_name(properties.get("country")) or (name if place_type == "country" else "")
+    parts = {}
+    for part in (city or district, state, country):
+        if part:
+            parts.setdefault(part.casefold(), part)
+    if not parts:
+        return None
+    street = named_street(feature, properties, frame)
+    if street:
+        context = f"Taken near {street}."
+    elif district and district.casefold() not in parts:
+        context = f"Taken in {district}."
+    else:
+        context = ""
+    return Place(", ".join(parts.values()), context)
+
+
 def read_frame(item, region):
     try:
         properties = item["properties"]
@@ -154,6 +243,7 @@ def read_frame(item, region):
             author=" ".join(author.split()), license_id=license_id, date=recorded.date().isoformat(),
             longitude=longitude, latitude=latitude, viewer=f"{region.origin}/?{query}",
             image_url=f"{region.origin}/api/pictures/{picture_id}/sd.jpg",
+            heading=camera_heading(properties.get("view:azimuth")),
         )
     except (KeyError, TypeError, ValueError, AttributeError):
         return None

@@ -4,7 +4,9 @@ import re
 from datetime import datetime
 from urllib.parse import urlencode, urlsplit
 
-from street_sources import Frame, SourceError, SourceRateLimited, distance_meters, download_frame, fetch_json
+from street_sources import (
+    Frame, SourceError, SourceRateLimited, camera_heading, distance_meters, download_frame, fetch_json,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -112,6 +114,7 @@ def read_frame(item, point, sector):
             longitude=longitude, latitude=latitude,
             viewer=f"https://kartaview.org/details/{sequence}/{index}",
             image_url=image_url, source_credit=SOURCE_CREDIT,
+            heading=camera_heading(item.get("heading")),
         )
     except (KeyError, TypeError, ValueError):
         return None
