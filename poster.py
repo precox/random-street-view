@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from html import escape
 from http.client import HTTPException
+from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -26,6 +27,13 @@ from street_sources import (
 LOG = logging.getLogger(__name__)
 MOSCOW = ZoneInfo("Europe/Moscow")
 ROOT = Path(__file__).resolve().parent
+PUBLICATION_WINDOWS = (
+    (12 * 60, 12 * 60 + 45),
+    (13 * 60 + 15, 14 * 60),
+    (18 * 60, 19 * 60 + 15),
+    (19 * 60 + 45, 21 * 60),
+)
+LAUNCH_REQUEST = Path("/run/random-street-view.launch")
 MONTHS = (
     "January", "February", "March", "April", "May", "June", "July", "August",
     "September", "October", "November", "December",
@@ -45,6 +53,30 @@ CREATE TABLE IF NOT EXISTS slots (
     PRIMARY KEY (channel, day)
 );
 CREATE INDEX IF NOT EXISTS slots_frame ON slots (channel, frame_id);
+CREATE TABLE IF NOT EXISTS publication_slots (
+    channel TEXT NOT NULL,
+    day TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    due_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'planned',
+    frame_id TEXT,
+    sequence TEXT,
+    region TEXT,
+    message_id INTEGER,
+    PRIMARY KEY (channel, day, slot)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS publication_launch ON publication_slots (channel) WHERE slot = 0;
+CREATE INDEX IF NOT EXISTS publication_frames ON publication_slots (channel, frame_id);
+CREATE TABLE IF NOT EXISTS telegram_cooldowns (
+    channel TEXT PRIMARY KEY,
+    retry_at INTEGER NOT NULL
+);
+CREATE VIEW IF NOT EXISTS publication_history AS
+    SELECT channel, day, due_at, status, frame_id, sequence, region FROM slots
+    UNION ALL
+    SELECT channel, day, due_at, status, frame_id, sequence, region FROM publication_slots;
 CREATE TABLE IF NOT EXISTS place_cache (
     endpoint TEXT NOT NULL,
     coordinates TEXT NOT NULL,
@@ -52,7 +84,11 @@ CREATE TABLE IF NOT EXISTS place_cache (
     context TEXT NOT NULL,
     PRIMARY KEY (endpoint, coordinates)
 );
-CREATE TABLE IF NOT EXISTS place_lookup_days (day TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS place_lookup_slots (
+    day TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    PRIMARY KEY (day, slot)
+);
 """
 
 
@@ -131,7 +167,7 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None):
     raise SourceError("No unused, openly licensed street frame found")
 
 
-def place_for_publication(db, frame, endpoint, day):
+def place_for_publication(db, frame, endpoint, day, slot):
     if not endpoint:
         return None
     key = (endpoint, frame.coordinates)
@@ -140,9 +176,11 @@ def place_for_publication(db, frame, endpoint, day):
     ).fetchone()
     if cached is not None:
         return Place(*cached)
-    # Commit the daily request allowance first, so a failed send or service restart cannot repeat it.
+    # Commit the slot's request allowance first, so a retry cannot repeat it.
     with db:
-        claimed = db.execute("INSERT OR IGNORE INTO place_lookup_days (day) VALUES (?)", (day,)).rowcount
+        claimed = db.execute(
+            "INSERT OR IGNORE INTO place_lookup_slots (day, slot) VALUES (?, ?)", (day, slot),
+        ).rowcount
     if not claimed:
         return None
     place = reverse_place(frame, endpoint)
@@ -184,38 +222,81 @@ def post_fields(frame, google_key, place=None):
     }
 
 
-def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_url=""):
-    clock = clock or (lambda: datetime.now(MOSCOW))
-    now = clock()
+def next_slot(db, channel, now, launch):
     day = now.date().isoformat()
-    midnight = datetime.combine(now.date(), time.min, tzinfo=MOSCOW)
+    midnight = int(datetime.combine(now.date(), time.min, tzinfo=MOSCOW).timestamp())
+    now_at = int(now.timestamp())
     current_minute = now.hour * 60 + now.minute
     with db:
-        interrupted = db.execute("UPDATE slots SET status = 'uncertain' WHERE status = 'sending'").rowcount
-        slot = db.execute("SELECT due_at, retry_at, status FROM slots WHERE channel = ? AND day = ?",
-                          (channel, day)).fetchone()
-        if slot is None:
-            minute = random.randrange(current_minute, 24 * 60)
-            due_at = int(midnight.timestamp()) + minute * 60
-            db.execute("INSERT INTO slots (channel, day, due_at) VALUES (?, ?, ?)", (channel, day, due_at))
-            slot = (due_at, 0, "planned")
-            LOG.info("Scheduled %s at %s", day, datetime.fromtimestamp(due_at, MOSCOW).isoformat())
+        interrupted = db.execute(
+            "UPDATE publication_slots SET status = 'uncertain' WHERE channel = ? AND status = 'sending'", (channel,),
+        ).rowcount
+        interrupted += db.execute(
+            "UPDATE slots SET status = 'uncertain' WHERE channel = ? AND status = 'sending'", (channel,),
+        ).rowcount
+        db.execute(
+            "UPDATE publication_slots SET status = 'expired' "
+            "WHERE channel = ? AND status = 'planned' AND expires_at <= ?", (channel, now_at),
+        )
+        if not db.execute(
+            "SELECT 1 FROM publication_slots WHERE channel = ? AND day = ? AND slot > 0", (channel, day),
+        ).fetchone():
+            for number, (start, end) in enumerate(PUBLICATION_WINDOWS, start=1):
+                expired = current_minute >= end
+                minute = start if expired else random.randrange(max(current_minute, start), end)
+                due_at = midnight + minute * 60
+                db.execute(
+                    "INSERT INTO publication_slots (channel, day, slot, due_at, expires_at, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (channel, day, number, due_at, midnight + end * 60, "expired" if expired else "planned"),
+                )
+                if not expired:
+                    LOG.info("Scheduled %s slot %s at %s", day, number, datetime.fromtimestamp(due_at, MOSCOW).isoformat())
+        if launch and not db.execute(
+            "SELECT 1 FROM publication_slots WHERE channel = ? AND slot = 0", (channel,),
+        ).fetchone():
+            db.execute(
+                "INSERT INTO publication_slots (channel, day, slot, due_at, expires_at) VALUES (?, ?, 0, ?, ?)",
+                (channel, day, now_at, midnight + 24 * 60 * 60),
+            )
+            # The launch replaces a regular slot that is currently open.
+            for number, (start, end) in enumerate(PUBLICATION_WINDOWS, start=1):
+                if start <= current_minute < end:
+                    db.execute(
+                        "UPDATE publication_slots SET status = 'expired' "
+                        "WHERE channel = ? AND day = ? AND slot = ? AND status = 'planned'",
+                        (channel, day, number),
+                    )
+                    break
     if interrupted:
         LOG.error("%s interrupted slot(s) marked uncertain. Check the channel before sending manually.", interrupted)
-    due_at, retry_at, status = slot
-    if status != "planned" or now.timestamp() < max(due_at, retry_at):
-        return
+    return db.execute(
+        "SELECT day, slot, expires_at FROM publication_slots "
+        "WHERE channel = ? AND day = ? AND status = 'planned' AND due_at <= ? AND retry_at <= ? "
+        "AND NOT EXISTS (SELECT 1 FROM telegram_cooldowns "
+        "WHERE channel = publication_slots.channel AND retry_at > ?) "
+        "ORDER BY slot LIMIT 1", (channel, day, now_at, now_at, now_at),
+    ).fetchone()
 
+
+def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_url="", launch=False):
+    clock = clock or (lambda: datetime.now(MOSCOW))
+    slot = next_slot(db, channel, clock().astimezone(MOSCOW), launch)
+    if slot is None:
+        return
+    day, number, window_end = slot
+    slot_key = (channel, day, number)
     active = "status IN ('sent', 'uncertain')"
     recent_regions = {
         row[0] for row in db.execute(
-            f"SELECT region FROM slots WHERE channel = ? AND {active} ORDER BY day DESC LIMIT 2", (channel,)
+            f"SELECT region FROM publication_history WHERE channel = ? AND {active} ORDER BY due_at DESC LIMIT 2",
+            (channel,),
         )
     }
     recent_sequences = {
         row[0] for row in db.execute(
-            f"SELECT sequence FROM slots WHERE channel = ? AND {active} AND day >= ?",
-            (channel, (now.date() - timedelta(days=7)).isoformat()),
+            f"SELECT sequence FROM publication_history WHERE channel = ? AND {active} AND day >= ?",
+            (channel, (date.fromisoformat(day) - timedelta(days=7)).isoformat()),
         )
     }
 
@@ -223,34 +304,47 @@ def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_u
         if frame.sequence in recent_sequences:
             return True
         return db.execute(
-            f"SELECT 1 FROM slots WHERE channel = ? AND frame_id = ? AND {active}",
+            f"SELECT 1 FROM publication_history WHERE channel = ? AND frame_id = ? AND {active}",
             (channel, frame.id),
         ).fetchone() is not None
 
-    def postpone(seconds):
+    def postpone(seconds, *, telegram_cooldown=False):
+        retry_at = ceil(clock().timestamp()) + seconds
+        status = "planned" if retry_at < window_end else "expired"
         with db:
             db.execute(
-                "UPDATE slots SET status = 'planned', retry_at = ? WHERE channel = ? AND day = ?",
-                (int(clock().timestamp()) + seconds, channel, day),
+                "UPDATE publication_slots SET status = ?, retry_at = ? WHERE channel = ? AND day = ? AND slot = ?",
+                (status, retry_at, *slot_key),
             )
+            if telegram_cooldown:
+                db.execute(
+                    "INSERT INTO telegram_cooldowns (channel, retry_at) VALUES (?, ?) "
+                    "ON CONFLICT(channel) DO UPDATE SET retry_at = MAX(retry_at, excluded.retry_at)",
+                    (channel, retry_at),
+                )
+        return "Retry scheduled." if status == "planned" else "Retry falls outside the publication window."
 
     try:
         frame, image = choose_frame(regions, blocked, recent_regions)
     except SourceError as exc:
-        postpone(600)
-        LOG.warning("%s: %s. Another attempt in 10 minutes.", day, exc)
+        LOG.warning("%s: %s. %s", day, exc, postpone(600))
         return
-    place = place_for_publication(db, frame, photon_url, day)
+    place = place_for_publication(db, frame, photon_url, day, number)
     fields = post_fields(frame, google_key, place)
-    if clock().date() != now.date():
-        LOG.info("Slot %s expired during image preparation", day)
+    if clock().timestamp() >= window_end:
+        with db:
+            db.execute(
+                "UPDATE publication_slots SET status = 'expired' WHERE channel = ? AND day = ? AND slot = ?", slot_key,
+            )
+        LOG.info("Publication window closed during image preparation for %s", day)
         return
 
     # Persist the send attempt before crossing the Telegram boundary.
     with db:
         db.execute(
-            "UPDATE slots SET status = 'sending', frame_id = ?, sequence = ?, region = ? WHERE channel = ? AND day = ?",
-            (frame.id, frame.sequence, frame.region_key, channel, day),
+            "UPDATE publication_slots SET status = 'sending', frame_id = ?, sequence = ?, region = ? "
+            "WHERE channel = ? AND day = ? AND slot = ?",
+            (frame.id, frame.sequence, frame.region_key, *slot_key),
         )
     try:
         result = telegram(token, "sendPhoto", {"chat_id": channel, **fields}, photo=image)
@@ -259,20 +353,22 @@ def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_u
     except TelegramError as exc:
         if exc.status == 429:
             delay = exc.retry_after if type(exc.retry_after) is int else 0
-            postpone(max(60, delay))
-            LOG.warning("%s: Telegram rate limit. Retry scheduled.", day)
+            LOG.warning("%s: Telegram rate limit. %s", day, postpone(max(60, delay), telegram_cooldown=True))
             return
         status = "failed" if exc.status else "uncertain"
         with db:
-            db.execute("UPDATE slots SET status = ? WHERE channel = ? AND day = ?", (status, channel, day))
+            db.execute(
+                "UPDATE publication_slots SET status = ? WHERE channel = ? AND day = ? AND slot = ?",
+                (status, *slot_key),
+            )
         LOG.error("%s: %s (%s). Check the channel and service logs.", day, status, exc)
         return
     with db:
         db.execute(
-            "UPDATE slots SET status = 'sent', message_id = ? WHERE channel = ? AND day = ?",
-            (result["message_id"], channel, day),
+            "UPDATE publication_slots SET status = 'sent', message_id = ? WHERE channel = ? AND day = ? AND slot = ?",
+            (result["message_id"], *slot_key),
         )
-    LOG.info("Published %s as Telegram message %s", frame.id, result["message_id"])
+    LOG.info("Published %s (slot %s) as Telegram message %s", frame.id, number, result["message_id"])
 
 
 def main():
@@ -323,7 +419,7 @@ def main():
                 return
             with closing(sqlite3.connect(state / "poster.sqlite3")) as db:
                 db.executescript(SCHEMA)
-                publish_due(db, channel, token, regions, google_key, photon_url=photon_url)
+                publish_due(db, channel, token, regions, google_key, photon_url=photon_url, launch=LAUNCH_REQUEST.exists())
     except (OSError, ValueError, SourceError, TelegramError, sqlite3.Error) as exc:
         LOG.error("%s", exc)
         return 1
