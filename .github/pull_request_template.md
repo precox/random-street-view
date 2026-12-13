@@ -1,9 +1,9 @@
-## Изменения
+## Changes
 
-<!-- Как меняется поведение и почему? -->
+<!-- Describe the change in behavior and why it is needed. -->
 
-## Проверки
+## Checks
 
 - [ ] `python3.12 ci/check.py`
 
-<!-- Если меняется эксплуатация, опишите необходимые действия и откат. -->
+<!-- For operational changes, include the required steps and rollback instructions. -->

@@ -1,36 +1,36 @@
-# Автопостинг «Случайной улицы»
+# Random Street View operations
 
-Автопостер планирует четыре фотопоста в календарный день. Минутный таймер systemd вызывает Python-процесс. При первом запуске за день процесс выбирает случайную минуту в каждом из четырёх интервалов по Москве и сохраняет её в SQLite.
+The publisher schedules four photo posts per calendar day. A systemd timer starts it every minute. On the first run of the day, it picks a random minute in each of the four intervals and stores the times in SQLite.
 
-| Слот | Время выхода, МСК |
+| Slot | Posting time in Moscow |
 | --- | --- |
 | 1 | 12:00–12:44 |
 | 2 | 13:15–13:59 |
 | 3 | 18:00–19:14 |
 | 4 | 19:45–20:59 |
 
-Паузы между интервалами оставляют не менее 30 минут между соседними публикациями внутри каждого окна. Пропущенный интервал закрывается без отправки. Для проверки планового времени откройте журнал `random-street-view.service`.
+Each pair of slots has a 30-minute break between its intervals. The publisher skips slots whose intervals have ended. Check the `random-street-view.service` journal for scheduled times.
 
-## Откуда берутся фотографии
+## Photo sources
 
-Бот использует два открытых каталога. В трёх четвертях попыток первым проверяется KartaView, в остальных — Panoramax. Если первый источник недоступен или не дал подходящего кадра, проверяется второй.
+The publisher tries KartaView first in three quarters of its selection attempts and Panoramax first in the rest. If the first source is unavailable or has no eligible photo, it tries the other.
 
-- **KartaView.** Бот запрашивает глобальную карту покрытия, разбивает области со снимками на крупные участки и выбирает случайный участок, маршрут и кадр рядом с ним. Участки вне двух последних постов идут первыми. Поиск ограничен четырьмя участками и двумя точками в каждом за одну попытку. Если KartaView отвечает кодом 429, поиск переключается на Panoramax. Фильтр принимает активные публичные снимки с маршрута, прошедшие обработку размытия, с именем автора и датой. [API поиска](https://kartaview.org/doc/photos), [карта покрытия](https://kartaview.org/doc/maptiles-coverage), [условия использования](https://kartaview.org/terms)
-- **Panoramax.** Бот перемешивает проверенные области из [regions.json](regions.json), отдаёт приоритет областям вне двух последних постов, затем выбирает случайный кадр из ответа. Помимо европейских городов проверены Тайбэй и Фритаун. Сначала запрашивает случайную четверть области, затем при необходимости ищет по всей области. Для публикации нужны автор, дата, плоский JPEG, лицензия CC BY-SA 4.0 и соседний кадр в той же последовательности на расстоянии 3–150 метров. [API Panoramax](https://docs.panoramax.fr/backend/api/api/), [URL проигрывателя](https://docs.panoramax.fr/web-viewer/03_URL_settings/)
+- **KartaView.** The publisher reads global coverage, divides the covered area into coarse sectors, and picks a random sector, route, and nearby frame. Sectors outside the last two posts take priority. Each attempt checks up to four sectors and two points per sector. An HTTP 429 response switches the search to Panoramax. Eligible images are active public photos from a route, have undergone blur processing, and carry a capture date and an author name. [Photo API](https://kartaview.org/doc/photos) · [Coverage map](https://kartaview.org/doc/maptiles-coverage) · [Terms of use](https://kartaview.org/terms)
+- **Panoramax.** The publisher shuffles the configured areas, prioritizes areas outside the last two posts, and picks a random frame from the results. The tested areas include European cities, Taipei, and Freetown. It searches a random quarter of the area first and expands to the full area if necessary. A frame needs an author, a date, a flat JPEG, a CC BY-SA 4.0 license, and a neighboring frame from the same sequence 3–150 meters away. [Regions](regions.json) · [Panoramax API](https://docs.panoramax.fr/backend/api/api/) · [Viewer URLs](https://docs.panoramax.fr/web-viewer/03_URL_settings/)
 
-Один и тот же кадр не повторяется, а последовательность отдыхает семь календарных дней. История Panoramax совместима с новым отбором.
+The publisher never repeats an image and keeps each sequence out of rotation for seven calendar days. It continues to use the existing Panoramax history.
 
-## Подписи
+## Captions
 
-Дата, автор, источник и лицензия берутся из карточки снимка в API KartaView или Panoramax. Если в карточке есть корректное направление камеры, бот добавляет его по-английски. Photon получает только координаты выбранного кадра и возвращает топонимы OpenStreetMap на английском, когда они доступны. Если рядом есть именованная улица, её название добавляется в короткую строку контекста. Отдельная строка в подписи указывает авторство данных OpenStreetMap. [API Photon](https://github.com/komoot/photon/blob/master/docs/api-v1.md#reverse), [атрибуция OpenStreetMap](https://www.openstreetmap.org/copyright)
+The capture date, author, source, and license come from the KartaView or Panoramax API record. The caption includes the camera direction in English when the record provides a valid heading. Photon receives the selected frame's coordinates and returns OpenStreetMap place names in English when available. If it finds a named street nearby, the caption mentions it in a short context line. OpenStreetMap data has its own credit line. [Photon API](https://github.com/komoot/photon/blob/master/docs/api-v1.md#reverse) · [OpenStreetMap attribution](https://www.openstreetmap.org/copyright)
 
-Бот делает до одного нового запроса к Photon на слот и сохраняет найденное место в SQLite. При сбое или отсутствии результата заголовком служит название области Panoramax или координаты KartaView. По умолчанию используется публичный сервер Photon для редких запросов. Задайте `STREET_VIEW_PHOTON_URL` с адресом другого совместимого `/reverse` или пустым значением, чтобы отключить геокодирование. [Условия использования демосервера Photon](https://github.com/komoot/photon#demo-server)
+The publisher makes at most one new Photon request per slot and caches the result in SQLite. If the lookup fails or returns no result, the caption uses the configured Panoramax region or the KartaView coordinates. The default is Photon's public server for occasional requests. Set `STREET_VIEW_PHOTON_URL` to another compatible `/reverse` endpoint, or leave its value empty to disable geocoding. [Photon demo server usage](https://github.com/komoot/photon#demo-server)
 
-**Keep exploring** открывает исходный кадр и маршрут, **View on map** показывает точку съёмки. **Nearby on Google Street View** открывает панораму Google около координат кадра. Maps URL работает без ключа, но покрытие в таком случае не проверяется. Если задан `GOOGLE_STREET_VIEW_API_KEY`, бот делает запрос к Street View Metadata и показывает кнопку только при подтверждённой панораме. Фото в Telegram поступает из KartaView или Panoramax. Для Street View Static API нужен включённый биллинг. По глобальному прайсу у статических кадров есть лимит 10 000 бесплатных событий в месяц, а запросы метаданных тарифицируются отдельно с неограниченным бесплатным лимитом. Стандартные условия Google ограничивают экспорт и повторное размещение изображений за пределами сервисов. [Maps URLs](https://developers.google.com/maps/documentation/urls/get-started#displaying-a-street-view-panorama), [тарифы](https://developers.google.com/maps/billing-and-pricing/pricing), [условия Street View Static API](https://developers.google.com/maps/documentation/streetview/policies)
+**Keep exploring** opens the original frame and route. **View on map** opens the capture location. **Nearby on Google Street View** links to Google's Street View near the capture coordinates. The Maps URL works without a key. With `GOOGLE_STREET_VIEW_API_KEY` set, the publisher checks Street View Metadata and includes the button only when it confirms a panorama. Posted photos come from KartaView and Panoramax. The Street View Static API requires billing. The global price list includes 10,000 free static image events per month and lists metadata as a separate SKU with an unlimited free usage cap. Google's standard policies restrict exporting and republishing imagery outside the service. [Maps URLs](https://developers.google.com/maps/documentation/urls/get-started#displaying-a-street-view-panorama) · [Pricing](https://developers.google.com/maps/billing-and-pricing/pricing) · [Street View Static API policies](https://developers.google.com/maps/documentation/streetview/policies)
 
-## Проверка и включение
+## Setup and local checks
 
-Для локальной проверки нужны Python 3.12 и доступ к публичным API KartaView и Panoramax. Команда сохраняет JPG по новому пути и выводит подпись и кнопки в JSON. Telegram для предпросмотра не вызывается.
+To preview a post locally, use Python 3.12 with access to the public KartaView and Panoramax APIs. The preview writes a JPG to a new path and prints the caption and buttons as JSON. It runs without contacting Telegram.
 
 ```sh
 python3 -B poster.py preview --region madrid --output /tmp/street-preview.jpg
@@ -38,9 +38,9 @@ python3 -B poster.py preview --source kartaview --output /tmp/street-world-previ
 python3.12 ci/check.py
 ```
 
-Для сервера разместите `poster.py`, `street_sources.py`, `kartaview.py` и `regions.json` в `/opt/random-street-view`. Дайте отдельному боту право публиковать сообщения в новом канале. Подготовьте `/etc/random-street-view.env` по [шаблону](deploy/random-street-view.env.example) с доступом только для администратора сервера. Для проверки передайте защищённое окружение с токеном и публичным `@username` или числовым ID канала. Команда `python3 -B poster.py check-telegram` проверяет тип чата и право бота публиковать, затем выводит подтверждённый ID. Запишите этот числовой ID в конфигурацию сервиса. [Telegram Bot API](https://core.telegram.org/bots/api#getchatmember)
+On the server, place `poster.py`, `street_sources.py`, `kartaview.py`, and `regions.json` in `/opt/random-street-view`. Give a dedicated bot permission to post in the new channel. Create `/etc/random-street-view.env` from the environment example and restrict access to the server administrator. For the check, supply the token and the public `@username` or numeric channel ID through the protected environment. Run `python3 -B poster.py check-telegram` to verify the chat type and posting permission. Save the verified numeric ID in the service configuration. [Environment example](deploy/random-street-view.env.example) · [Telegram Bot API](https://core.telegram.org/bots/api#getchatmember)
 
-После проверки точной цели разместите [service](deploy/random-street-view.service) и [timer](deploy/random-street-view.timer) в `/etc/systemd/system`. Активируйте таймер только для канала, в котором уже можно публиковать. В первый проход сразу может выпасть текущая минута.
+After verifying the target channel, install the publisher service and timer in `/etc/systemd/system`. Enable the timer when the channel is ready to receive posts. The first run may pick the current minute if a posting interval is open. [Service unit](deploy/random-street-view.service) · [Timer unit](deploy/random-street-view.timer)
 
 ```sh
 sudo systemctl daemon-reload
@@ -49,9 +49,9 @@ systemctl list-timers random-street-view.timer
 sudo journalctl -u random-street-view.service -n 40 --no-pager
 ```
 
-### Разовый стартовый пост
+### One-time launch post
 
-После деплоя проверенного релиза создайте флаг `/run/random-street-view.launch` и запустите штатный сервис.
+After deploying a verified release, create the launch flag and start the regular publisher service.
 
 ```sh
 sudo install -o root -g root -m 0644 /dev/null /run/random-street-view.launch
@@ -59,15 +59,15 @@ sudo systemctl start random-street-view.service
 sudo journalctl -u random-street-view.service -n 20 --no-pager
 ```
 
-Стартовый пост может выйти за пределами расписания. В открытом интервале он занимает место ожидающего планового поста. Сервис записывает стартовый слот в SQLite один раз для канала и сохраняет результат доставки. Запись `Published … (slot 0) as Telegram message …` подтверждает отправку. После проверки записи удалите флаг командой `sudo rm -f /run/random-street-view.launch`. При временной ошибке штатный таймер продолжит попытки до полуночи. При неопределённом результате сверяйте пост с каналом.
+The launch post can run outside the regular schedule. During an open interval, it takes the place of that interval's pending post. The publisher records one launch slot per channel in SQLite and stores the delivery result. Look for `Published … (slot 0) as Telegram message …` to confirm delivery, then remove the flag with `sudo rm -f /run/random-street-view.launch`. On transient errors, the regular timer retries until midnight. If delivery is uncertain, check the channel.
 
-## Разработка и деплой
+## Development and deployment
 
-Создайте ветку от свежего `origin/main`, запустите `python3.12 ci/check.py` и откройте PR. Проверка компилирует Python-файлы, читает список регионов штатным загрузчиком и запускает unittest без внешней сети и токенов. Ревью и обсуждение проходят во вкладке **Files changed**. Сливать PR можно после прохождения проверки **Python 3.12** и закрытия обсуждений. Отчёт покрытия доступен в сводке CI и артефакте `coverage-python-3.12`.
+Start from an up-to-date `origin/main`, create a branch, run `python3.12 ci/check.py`, and open a pull request. The check compiles the Python files, validates the region list with the production loader, and runs unittest without network access or tokens. Review changes in the GitHub pull request. Merge after **Python 3.12** passes and all review threads are resolved. Coverage is available in the CI summary and the `coverage-python-3.12` artifact.
 
-После merge GitHub Actions повторяет проверку для нового коммита `main` и публикует его SHA в ветке `ci-verified`. Отдельный таймер на сервере раз в минуту проверяет обе ветки и устанавливает релиз, только если они указывают на один коммит. Следующий вызов таймера публикации использует этот релиз. Файл окружения, база SQLite и расписание остаются общими для всех релизов. GitHub Actions не получает доступ к серверу или токену Telegram.
+After a merge, GitHub Actions checks the new `main` commit and publishes its SHA to `ci-verified`. A separate server timer checks both branches every minute and installs a release only when they point to the same commit. The next invocation of the publisher uses the new release. The environment file, SQLite database, and scheduled slots are shared across releases. GitHub Actions runs without access to the server or Telegram token.
 
-Для первого включения разместите компоненты обновления из проверенной копии репозитория. Эти команды рассчитаны на сервер, где [уже настроен](#проверка-и-включение) основной таймер публикации.
+To enable automatic deployment, install the updater from a verified checkout on a server with the publisher timer already set up. [Publisher setup](#setup-and-local-checks)
 
 ```sh
 sudo install -o root -g root -m 0644 deploy/update_release.py /usr/local/sbin/random-street-view-deploy.py
@@ -79,10 +79,10 @@ sudo journalctl -u random-street-view-deploy.service -n 40 --no-pager
 systemctl show -p WorkingDirectory random-street-view.service
 ```
 
-Файлы релиза хранятся в `/opt/random-street-view/releases/<SHA>/`. Автоматически обновляются только файлы приложения. Для изменения установленных unit-файлов и обновляющего скрипта повторите установку вручную. Чтобы отложить обновления, остановите таймер деплоя и его service. Для отката к первоначальной установке удалите `/etc/systemd/system/random-street-view.service.d/10-release.conf` и выполните `sudo systemctl daemon-reload`. Для отката к другому сохранённому релизу укажите его каталог в `WorkingDirectory` и абсолютный путь к его `poster.py` в `ExecStart` того же файла.
+Release files are stored in `/opt/random-street-view/releases/<SHA>/`. Automatic deployment updates the application files. Reinstall the updater and unit files manually when they change. To pause deployments, stop the deployment timer and service. To roll back to the original installation, remove `/etc/systemd/system/random-street-view.service.d/10-release.conf` and run `sudo systemctl daemon-reload`. To switch to another saved release, set its directory in `WorkingDirectory` and the absolute path to its `poster.py` in `ExecStart` in the same drop-in.
 
-## Восстановление
+## Recovery
 
-SQLite хранится в `/var/lib/random-street-view`. Один экземпляр обработчика работает под файловой блокировкой. Если источник недоступен или нет подходящего снимка, новая попытка назначается через десять минут в пределах интервала слота. При ответе Telegram 429 пауза `retry_after` сохраняется для всего канала и действует на следующие слоты. Таймаут, неизвестный результат Telegram или прерванная отправка переводят слот в `uncertain`. Сверьте результат в канале перед ручной отправкой. Явное отклонение Telegram другим кодом 4xx завершает слот с ошибкой. История прежнего ежедневного расписания также учитывается при проверке повторов кадров и маршрутов.
+SQLite state lives under `/var/lib/random-street-view`. A file lock limits the publisher to one process at a time. When an image source fails or has no eligible photo, the publisher retries after ten minutes if the slot is still open. On a Telegram 429 response, the `retry_after` delay applies to the whole channel, including subsequent slots. A timeout, an unknown Telegram response, or an interrupted send marks the slot `uncertain`. Check the channel before sending manually. Other explicit Telegram 4xx responses mark the slot as failed. History from the previous daily schedule still contributes to image and route deduplication.
 
-Чтобы остановить автоматическую публикацию, выполните `sudo systemctl disable --now random-street-view.timer`. Уже запущенный процесс можно проверить через `systemctl status random-street-view.service`.
+To stop automatic publishing, run `sudo systemctl disable --now random-street-view.timer`. Check whether the publisher is running with `systemctl status random-street-view.service`.

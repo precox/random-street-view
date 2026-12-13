@@ -16,7 +16,7 @@ import street_sources
 from street_sources import Frame, Place, Region, SourceError, SourceRateLimited
 
 
-REGION = Region("sample", "Тест <город>", "https://panoramax.example", (4, 45, 5, 46))
+REGION = Region("sample", "São Tomé <city>", "https://panoramax.example", (4, 45, 5, 46))
 FRAME = Frame(
     id="44c46669-693c-4c03-9cae-8793bf7c74d5", sequence="bf1387f0-04e1-4f48-9846-4c49c2b872ca",
     region_key=REGION.key, title=REGION.title, author="A & B", license_id="CC-BY-SA-4.0",
