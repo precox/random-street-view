@@ -38,22 +38,30 @@ class SchedulerTests(unittest.TestCase):
         self.select = self.enterContext(patch("poster.choose_frame", return_value=(FRAME, PHOTO)))
         self.send = self.enterContext(patch("poster.telegram", return_value={"message_id": 42}))
 
-    def tick(self):
-        poster.publish_due(self.db, CHANNEL, "fixture", [REGION], "", clock=lambda: self.now)
+    def tick(self, *, launch=False):
+        poster.publish_due(self.db, CHANNEL, "fixture", [REGION], "", clock=lambda: self.now, launch=launch)
 
-    def slot(self):
-        return self.db.execute("SELECT due_at, status, message_id FROM slots WHERE day = ?", (self.day,)).fetchone()
+    def slot(self, number=1):
+        return self.db.execute(
+            "SELECT due_at, status, message_id FROM publication_slots WHERE day = ? AND slot = ?",
+            (self.day, number),
+        ).fetchone()
 
     def due(self):
-        self.db.execute("INSERT INTO slots (channel, day, due_at) VALUES (?, ?, ?)",
-                        (CHANNEL, self.day, int(self.now.timestamp())))
+        end = self.now.replace(hour=12, minute=45)
+        self.db.execute(
+            "INSERT INTO publication_slots (channel, day, slot, due_at, expires_at) VALUES (?, ?, 1, ?, ?)",
+            (CHANNEL, self.day, int(self.now.timestamp()), int(end.timestamp())),
+        )
         self.db.commit()
 
     def test_schedule_is_preserved_and_delivered_once(self):
-        with patch("poster.random.randrange", return_value=750) as draw:
+        with patch("poster.random.randrange", side_effect=[750, 800, 1100, 1200]) as draw:
             self.tick()
             self.tick()
-            draw.assert_called_once_with(720, 1440)
+            self.assertEqual([call.args for call in draw.call_args_list], [
+                (720, 765), (795, 840), (1080, 1155), (1185, 1260),
+            ])
         due_at, status, _ = self.slot()
         self.assertEqual(status, "planned")
         self.send.assert_not_called()
@@ -62,6 +70,49 @@ class SchedulerTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.slot(), (due_at, "sent", 42))
         self.send.assert_called_once()
+
+    def test_four_slots_send_once_each(self):
+        self.now = self.now.replace(hour=9)
+        self.tick()
+        for number in range(1, 5):
+            self.now = datetime.fromtimestamp(self.slot(number)[0], poster.MOSCOW)
+            self.select.return_value = (replace(FRAME, id=str(number), sequence=str(number)), PHOTO)
+            self.tick()
+            self.tick()
+        self.assertEqual(self.send.call_count, 4)
+        self.assertTrue(all(self.slot(number)[1] == "sent" for number in range(1, 5)))
+
+    def test_expired_slot_does_not_send_outside_its_window(self):
+        self.due()
+        self.now = self.now.replace(hour=12, minute=45)
+        self.tick()
+        self.select.assert_not_called()
+        self.assertEqual(self.slot()[1], "expired")
+
+    def test_late_retry_cannot_spill_into_next_slot(self):
+        self.now = self.now.replace(hour=12, minute=40)
+        self.due()
+        self.select.side_effect = SourceError("fixture")
+        with self.assertLogs("poster", "WARNING"):
+            self.tick()
+        self.assertEqual(self.slot()[1], "expired")
+        self.send.assert_not_called()
+
+    def test_launch_can_send_after_hours_and_is_idempotent(self):
+        self.now = self.now.replace(hour=22)
+        self.tick(launch=True)
+        self.tick(launch=True)
+        self.now += timedelta(days=1)
+        self.tick(launch=True)
+        self.send.assert_called_once()
+        self.assertEqual(self.slot(0)[1:], ("sent", 42))
+        self.assertTrue(all(self.slot(number)[1] == "expired" for number in range(1, 5)))
+
+    def test_launch_replaces_the_open_slot(self):
+        self.tick(launch=True)
+        self.assertEqual(self.slot(0)[1:], ("sent", 42))
+        self.assertEqual(self.slot(1)[1], "expired")
+        self.assertEqual(self.slot(2)[1], "planned")
 
     def test_source_error_and_rate_limit_can_retry(self):
         self.due()
@@ -96,7 +147,7 @@ class SchedulerTests(unittest.TestCase):
     def test_restart_after_interrupted_send_does_not_retry(self):
         self.due()
         with self.db:
-            self.db.execute("UPDATE slots SET status = 'sending'")
+            self.db.execute("UPDATE publication_slots SET status = 'sending'")
         with self.assertLogs("poster", "ERROR"):
             self.tick()
         self.assertEqual(self.slot()[1], "uncertain")
@@ -133,15 +184,16 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.slot()[1:], ("sent", 42))
         self.assertIn("Photo by A &amp; B", self.send.call_args.args[2]["caption"])
 
-    def test_place_cache_reuses_results_and_limits_daily_requests(self):
+    def test_place_cache_reuses_results_and_limits_requests_per_slot(self):
         place = Place("Ballari, Karnataka, India", "Taken near Ballary Ring Road.")
         different_point = replace(FRAME, latitude=45.2)
         endpoint = street_sources.PHOTON_REVERSE
         with patch("poster.reverse_place", return_value=place) as lookup:
-            self.assertEqual(poster.place_for_publication(self.db, FRAME, endpoint, self.day), place)
-            self.assertIsNone(poster.place_for_publication(self.db, different_point, endpoint, self.day))
-            self.assertEqual(poster.place_for_publication(self.db, FRAME, endpoint, "2026-12-14"), place)
-        lookup.assert_called_once_with(FRAME, endpoint)
+            self.assertEqual(poster.place_for_publication(self.db, FRAME, endpoint, self.day, 1), place)
+            self.assertIsNone(poster.place_for_publication(self.db, different_point, endpoint, self.day, 1))
+            self.assertEqual(poster.place_for_publication(self.db, different_point, endpoint, self.day, 2), place)
+            self.assertEqual(poster.place_for_publication(self.db, FRAME, endpoint, "2026-12-14", 1), place)
+        self.assertEqual(lookup.call_count, 2)
 
 
 class IntegrationTests(unittest.TestCase):
