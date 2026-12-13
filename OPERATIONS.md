@@ -20,7 +20,7 @@
 ```sh
 python3 -B poster.py preview --region madrid --output /tmp/street-preview.jpg
 python3 -B poster.py preview --source kartaview --output /tmp/street-world-preview.jpg
-python3 -B -m unittest -v
+python3.12 ci/check.py
 ```
 
 Для сервера разместите `poster.py`, `street_sources.py`, `kartaview.py` и `regions.json` в `/opt/random-street-view`. Дайте отдельному боту право публиковать сообщения в новом канале. Подготовьте `/etc/random-street-view.env` по [шаблону](deploy/random-street-view.env.example) с доступом только для администратора сервера. Для проверки передайте защищённое окружение с токеном и публичным `@username` или числовым ID канала. Команда `python3 -B poster.py check-telegram` проверяет тип чата и право бота публиковать, затем выводит подтверждённый ID. Запишите этот числовой ID в конфигурацию сервиса. [Telegram Bot API](https://core.telegram.org/bots/api#getchatmember)
@@ -33,6 +33,26 @@ sudo systemctl enable --now random-street-view.timer
 systemctl list-timers random-street-view.timer
 sudo journalctl -u random-street-view.service -n 40 --no-pager
 ```
+
+## Разработка и деплой
+
+Создайте ветку от свежего `origin/main`, запустите `python3.12 ci/check.py` и откройте PR. Проверка компилирует Python-файлы, читает список регионов штатным загрузчиком и запускает unittest без внешней сети и токенов. Ревью и обсуждение проходят во вкладке **Files changed**. Сливать PR можно после прохождения проверки **Python 3.12** и закрытия обсуждений. Отчёт покрытия доступен в сводке CI и артефакте `coverage-python-3.12`.
+
+После merge GitHub Actions повторяет проверку для нового коммита `main` и публикует его SHA в ветке `ci-verified`. Отдельный таймер на сервере раз в минуту проверяет обе ветки и устанавливает релиз, только если они указывают на один коммит. Следующий вызов таймера публикации использует этот релиз. Файл окружения, база SQLite и расписание остаются общими для всех релизов. GitHub Actions не получает доступ к серверу или токену Telegram.
+
+Для первого включения разместите компоненты обновления из проверенной копии репозитория. Эти команды рассчитаны на сервер, где [уже настроен](#проверка-и-включение) основной таймер публикации.
+
+```sh
+sudo install -o root -g root -m 0644 deploy/update_release.py /usr/local/sbin/random-street-view-deploy.py
+sudo install -o root -g root -m 0644 deploy/random-street-view-deploy.service deploy/random-street-view-deploy.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now random-street-view-deploy.timer
+systemctl list-timers random-street-view-deploy.timer
+sudo journalctl -u random-street-view-deploy.service -n 40 --no-pager
+systemctl show -p WorkingDirectory random-street-view.service
+```
+
+Файлы релиза хранятся в `/opt/random-street-view/releases/<SHA>/`. Автоматически обновляются только файлы приложения. Для изменения установленных unit-файлов и обновляющего скрипта повторите установку вручную. Чтобы отложить обновления, остановите таймер деплоя и его service. Для отката к первоначальной установке удалите `/etc/systemd/system/random-street-view.service.d/10-release.conf` и выполните `sudo systemctl daemon-reload`. Для отката к другому сохранённому релизу укажите его каталог в `WorkingDirectory` и абсолютный путь к его `poster.py` в `ExecStart` того же файла.
 
 ## Восстановление
 
