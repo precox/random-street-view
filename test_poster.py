@@ -189,7 +189,7 @@ class SchedulerTests(unittest.TestCase):
                 (CHANNEL, old_day, FRAME.id, FRAME.sequence, REGION.key),
             )
 
-        def verify_history(regions, blocked, recent_regions, *, mapillary_token):
+        def verify_history(regions, blocked, recent_regions, *, mapillary_token, geograph_key):
             self.assertTrue(blocked(FRAME))
             self.assertEqual(recent_regions, {REGION.key})
             raise SourceError("fixture exhausted")
@@ -209,6 +209,31 @@ class SchedulerTests(unittest.TestCase):
         lookup.assert_called_once_with(FRAME, street_sources.PHOTON_REVERSE)
         self.assertEqual(self.slot()[1:], ("sent", 42))
         self.assertIn("Photo by A &amp; B", self.send.call_args.args[2]["caption"])
+
+    def test_geograph_blocks_an_old_commons_copy(self):
+        self.due()
+        with self.db:
+            self.db.execute(
+                "INSERT INTO slots (channel, day, due_at, status, frame_id) VALUES (?, ?, 0, 'sent', ?)",
+                (CHANNEL, "2026-10-01", "commons:1234"),
+            )
+        direct = replace(FRAME, id="geograph:5678", sequence="geograph:5678")
+
+        def choose(regions, blocked, recent_regions, *, mapillary_token, geograph_key):
+            self.assertTrue(blocked(direct))
+            self.assertTrue(blocked(direct))
+            raise SourceError("fixture")
+
+        self.select.side_effect = choose
+        with (
+            patch("poster.commons_geograph_ids", return_value={"commons:1234": "geograph:5678"}) as aliases,
+            self.assertLogs("poster", "WARNING"),
+        ):
+            poster.publish_due(
+                self.db, CHANNEL, "fixture", [REGION], "", clock=lambda: self.now, geograph_key="fixture-key",
+            )
+        aliases.assert_called_once_with(["commons:1234"])
+        self.send.assert_not_called()
 
     def test_place_cache_reuses_results_and_limits_requests_per_slot(self):
         place = Place("Ballari, Karnataka, India", "Taken near Ballary Ring Road.")
@@ -364,11 +389,56 @@ class IntegrationTests(unittest.TestCase):
         metadata["Attribution"] = {"value": "<i>Old Road</i> by Example Author"}
         mirror = street_sources.read_commons({**page, "title": "File:Old Road - geograph.org.uk - 1234.jpg"}, REGION)
         self.assertEqual(mirror.viewer, "https://www.geograph.org.uk/photo/1234")
+        self.assertEqual((mirror.id, mirror.legacy_commons_id), ("geograph:1234", "commons:1234"))
         self.assertIn("Old Road by Example Author /", poster.post_fields(mirror, "")["caption"])
         self.assertIsNone(street_sources.read_commons({**page, "title": "File:Street map.jpg"}, REGION))
         self.assertIsNone(street_sources.read_commons({**page, "coordinates": []}, REGION))
         page["imageinfo"][0]["extmetadata"]["LicenseUrl"]["value"] = "https://creativecommons.org/licenses/by-nc/4.0/"
         self.assertIsNone(street_sources.read_commons(page, REGION))
+
+    def test_direct_geograph_uses_an_attributed_photo_from_the_requested_area(self):
+        item = {
+            "guid": "1894941", "title": "SE4339 : Road to Aberford", "author": "Mark Anderson",
+            "lat": "45.1", "long": "4.1", "imageTaken": "2010-06-04", "category": "Roads",
+        }
+        details = (
+            b'<geograph><status state="ok" />'
+            b'<img src="https://s0.geograph.org.uk/photos/1894941.jpg" width="640" height="480" /></geograph>'
+        )
+        with (
+            patch("street_sources.fetch_json", return_value={"items": [item]}) as search,
+            patch("street_sources.fetch", return_value=(details, "application/xml")) as detail,
+            patch("street_sources.download_frame", return_value=PHOTO),
+        ):
+            frame, image = street_sources.choose_geograph(REGION, lambda _: False, Random(0), "fixture-key")
+        self.assertEqual((frame.id, frame.sequence, image), ("geograph:1894941", "geograph:1894941", PHOTO))
+        self.assertEqual(frame.image_url, "https://s0.geograph.org.uk/photos/1894941.jpg")
+        self.assertFalse(search.call_args.kwargs["allow_redirects"])
+        self.assertFalse(detail.call_args.kwargs["allow_redirects"])
+        self.assertEqual(parse_qs(urlsplit(search.call_args.args[0]).query)["location"], ["45.500000,4.500000"])
+        caption = poster.post_fields(frame, "")["caption"]
+        self.assertIn("4 June 2010\nPhoto by Mark Anderson", caption)
+        self.assertIn("CC BY-SA 2.0", caption)
+        self.assertNotIn("fixture-key", caption)
+        self.assertIsNone(street_sources.read_geograph({**item, "lat": 43}, REGION))
+        self.assertIsNone(street_sources.read_geograph({**item, "title": "SE4339 : Road map"}, REGION))
+
+    def test_geograph_is_tried_before_commons_only_in_eligible_areas(self):
+        region = replace(REGION, origin=None, geograph=True)
+        with (
+            patch("poster.choose_kartaview_in_area", side_effect=SourceError("fixture")),
+            patch("poster.choose_geograph", return_value=(FRAME, PHOTO)) as geograph,
+            patch("poster.choose_commons", return_value=(FRAME, PHOTO)) as commons,
+            self.assertLogs("poster", "WARNING"),
+        ):
+            poster.choose_frame([region], lambda _: False, set(), Random(0), geograph_key="fixture-key")
+            geograph.assert_called_once()
+            commons.assert_not_called()
+            geograph.reset_mock()
+            poster.choose_frame([replace(region, geograph=False)], lambda _: False, set(), Random(0),
+                                geograph_key="fixture-key")
+            geograph.assert_not_called()
+            commons.assert_called_once()
 
     def test_mapillary_uses_bounded_bbox_and_private_authorization(self):
         item = {

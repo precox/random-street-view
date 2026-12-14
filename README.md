@@ -5,7 +5,7 @@ An automated publisher for the Telegram channel [@random_street_view](https://t.
 ## How posting works
 
 1. A systemd timer runs the publisher every minute. On its first run each day, it picks two random times between 12:00 and 14:00 Moscow time and two between 18:00 and 21:00, then saves them in SQLite.
-2. When a slot is due, the publisher picks an area and looks for an eligible image across its available street-view sources. Wikimedia Commons supplies standalone street photos when the area has no usable route frame. The publication history prevents duplicate images and keeps each route out of rotation for seven days.
+2. When a slot is due, the publisher picks an area and looks for an eligible image across its available street-view sources. Geograph and Wikimedia Commons supply standalone street photos when the area has no usable route frame. The publication history prevents duplicate images and keeps each route out of rotation for seven days.
 3. The publisher sends the photo through the Telegram Bot API and records the message ID. If Telegram does not confirm the result, check the channel before retrying.
 
 **Keep exploring** opens the original image, and **View on map** shows the exact coordinates. A post may also link to a Google Street View panorama nearby. [Operations guide](OPERATIONS.md)
