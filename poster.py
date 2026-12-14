@@ -7,24 +7,27 @@ import random
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from html import escape
 from http.client import HTTPException
 from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from kartaview import choose_kartaview
+from kartaview import choose_kartaview, choose_kartaview_in_area
 from street_sources import (
-    LICENSES, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, choose_panoramax,
-    google_street_view, load_regions, reverse_place,
+    LICENSES, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, SourceRateLimited, choose_amsterdam,
+    choose_commons, choose_mapillary, choose_panoramax, google_street_view, load_regions, reverse_place,
 )
 
 
 LOG = logging.getLogger(__name__)
+PHOTO_SOURCES = ("kartaview", "panoramax", "mapillary", "commons", "amsterdam")
 MOSCOW = ZoneInfo("Europe/Moscow")
 ROOT = Path(__file__).resolve().parent
 PUBLICATION_WINDOWS = (
@@ -150,20 +153,51 @@ def check_telegram(token, channel):
     return {"chat_id": chat["id"], "title": chat["title"], "bot": bot["username"]}
 
 
-def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None):
+def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, mapillary_token="", area=None):
     rng = rng or random.SystemRandom()
+    if source == "kartaview" and area is None:
+        return choose_kartaview(blocked, recent_regions, rng)
+    if source == "mapillary" and not mapillary_token:
+        raise SourceError("Set MAPILLARY_ACCESS_TOKEN to use Mapillary")
     providers = {
-        "kartaview": lambda: choose_kartaview(blocked, recent_regions, rng),
-        "panoramax": lambda: choose_panoramax(regions, blocked, recent_regions, rng),
+        "kartaview": lambda region: choose_kartaview_in_area(region, blocked, rng),
+        "panoramax": lambda region: choose_panoramax([region], blocked, recent_regions, rng),
+        "mapillary": lambda region: choose_mapillary(region, blocked, rng, mapillary_token),
+        "amsterdam": lambda region: choose_amsterdam(region, blocked, rng),
+        "commons": lambda region: choose_commons(region, blocked, rng),
     }
-    if source:
-        return providers[source]()
-    order = ("kartaview", "panoramax") if rng.random() < 0.75 else ("panoramax", "kartaview")
-    for name in order:
-        try:
-            return providers[name]()
-        except SourceError as exc:
-            LOG.warning("%s: %s", name, exc)
+    areas = [
+        region for region in regions
+        if (area is None or region.key == area)
+        and (source != "panoramax" or region.origin)
+        and (source != "amsterdam" or region.key == "amsterdam")
+    ]
+    rng.shuffle(areas)
+    areas.sort(key=lambda region: region.key in recent_regions)
+    rate_limited = set()
+    for region in areas if source == "panoramax" else areas[:2]:
+        routes = ["kartaview"]
+        if region.origin:
+            routes.append("panoramax")
+        if mapillary_token:
+            routes.append("mapillary")
+        if region.key == "amsterdam":
+            routes.append("amsterdam")
+        rng.shuffle(routes)
+        choices = [source] if source else [*routes, "commons"]
+        for name in choices:
+            if name in rate_limited:
+                continue
+            try:
+                frame, image = providers[name](region)
+                return replace(frame, region_key=region.key, yandex_panorama=region.yandex_panorama), image
+            except SourceRateLimited as exc:
+                rate_limited.add(name)
+                LOG.warning("%s in %s: %s", name, region.key, exc)
+            except SourceError as exc:
+                LOG.warning("%s in %s: %s", name, region.key, exc)
+    if not source and area is None and "kartaview" not in rate_limited:
+        return choose_kartaview(blocked, recent_regions, rng)
     raise SourceError("No unused, openly licensed street frame found")
 
 
@@ -194,27 +228,40 @@ def post_fields(frame, google_key, place=None):
     license_name, license_url = LICENSES[frame.license_id]
     parts = [f"📍 <b>{escape(place.title if place else frame.title)}</b>"]
     context = [place.context] if place and place.context else []
+    if frame.presentation_note:
+        context.append(frame.presentation_note)
     if frame.heading is not None:
         direction = DIRECTIONS[int((frame.heading + 22.5) // 45) % len(DIRECTIONS)]
         context.append(f"Camera facing {direction}.")
     if context:
         parts.append(escape(" ".join(context)))
-    recorded = date.fromisoformat(frame.date)
+    recorded = frame.date
+    if len(recorded) == 10:
+        capture_date = date.fromisoformat(recorded)
+        recorded = f"{capture_date.day} {MONTHS[capture_date.month - 1]} {capture_date.year}"
+    credit = escape(frame.attribution_text or f"Photo by {frame.author}")
+    source_text = frame.source_credit
+    if frame.work_title and frame.work_title.casefold() not in frame.attribution_text.casefold():
+        source_text = f"{frame.work_title} (via {source_text})"
     photo_credit = (
-        f'{recorded.day} {MONTHS[recorded.month - 1]} {recorded.year}\n'
-        f'Photo by {escape(frame.author)} / <a href="{escape(frame.viewer, quote=True)}">'
-        f'{escape(frame.source_credit)}</a> · <a href="{license_url}">{license_name}</a>'
+        f'{credit} / <a href="{escape(frame.viewer, quote=True)}">'
+        f'{escape(source_text)}</a> · <a href="{license_url}">{license_name}</a>'
     )
+    if recorded:
+        photo_credit = f"{recorded}\n{photo_credit}"
     if place:
         photo_credit += f'\nPlace data © <a href="{OSM_CREDIT}">OpenStreetMap contributors</a>'
     parts.append(photo_credit)
     buttons = [[
-        {"text": "Keep exploring", "url": frame.viewer},
+        {"text": frame.viewer_label, "url": frame.viewer},
         {"text": "View on map", "url": frame.map_url},
     ]]
     google_url = google_street_view(frame, google_key)
     if google_url:
         buttons.append([{"text": "Nearby on Google Street View", "url": google_url}])
+    if frame.yandex_panorama:
+        query = urlencode({"ll": f"{frame.longitude:.7f},{frame.latitude:.7f}", "z": 17, "l": "stv"})
+        buttons.append([{"text": "Panorama map on Yandex", "url": f"https://yandex.com/maps/?{query}"}])
     return {
         "caption": "\n\n".join(parts),
         "parse_mode": "HTML",
@@ -279,7 +326,7 @@ def next_slot(db, channel, now, launch):
     ).fetchone()
 
 
-def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_url="", launch=False):
+def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_url="", launch=False, mapillary_token=""):
     clock = clock or (lambda: datetime.now(MOSCOW))
     slot = next_slot(db, channel, clock().astimezone(MOSCOW), launch)
     if slot is None:
@@ -325,7 +372,7 @@ def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_u
         return "Retry scheduled." if status == "planned" else "Retry falls outside the publication window."
 
     try:
-        frame, image = choose_frame(regions, blocked, recent_regions)
+        frame, image = choose_frame(regions, blocked, recent_regions, mapillary_token=mapillary_token)
     except SourceError as exc:
         LOG.warning("%s: %s. %s", day, exc, postpone(600))
         return
@@ -376,7 +423,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     preview = commands.add_parser("preview", help="Download one sample without sending it")
     preview.add_argument("--region")
-    preview.add_argument("--source", choices=("panoramax", "kartaview"))
+    preview.add_argument("--source", choices=PHOTO_SOURCES)
     preview.add_argument("--output", type=Path, default=Path("preview.jpg"))
     commands.add_parser("check-telegram", help="Check the channel and bot permissions without posting")
     commands.add_parser("tick", help="Publish the current daily slot if due")
@@ -385,18 +432,16 @@ def main():
     token = os.environ.get("STREET_VIEW_BOT_TOKEN", "").strip()
     channel = os.environ.get("STREET_VIEW_CHAT_ID", "").strip()
     google_key = os.environ.get("GOOGLE_STREET_VIEW_API_KEY", "").strip()
+    mapillary_token = os.environ.get("MAPILLARY_ACCESS_TOKEN", "").strip()
     photon_url = os.environ.get("STREET_VIEW_PHOTON_URL", PHOTON_REVERSE).strip()
     try:
         if args.command == "preview":
             regions = load_regions(ROOT / "regions.json")
-            if args.region:
-                if args.source == "kartaview":
-                    parser.error("--region selects a Panoramax region")
-                regions = [region for region in regions if region.key == args.region]
-                if not regions:
-                    parser.error(f"unknown region: {args.region}")
-            source = "panoramax" if args.region else args.source
-            frame, image = choose_frame(regions, lambda frame: False, set(), source=source)
+            if args.region and not any(region.key == args.region for region in regions):
+                parser.error(f"unknown region: {args.region}")
+            frame, image = choose_frame(
+                regions, lambda frame: False, set(), source=args.source, area=args.region, mapillary_token=mapillary_token,
+            )
             with args.output.open("xb") as output:
                 output.write(image)
             place = reverse_place(frame, photon_url) if photon_url else None
@@ -419,7 +464,10 @@ def main():
                 return
             with closing(sqlite3.connect(state / "poster.sqlite3")) as db:
                 db.executescript(SCHEMA)
-                publish_due(db, channel, token, regions, google_key, photon_url=photon_url, launch=LAUNCH_REQUEST.exists())
+                publish_due(
+                    db, channel, token, regions, google_key, photon_url=photon_url,
+                    launch=LAUNCH_REQUEST.exists(), mapillary_token=mapillary_token,
+                )
     except (OSError, ValueError, SourceError, TelegramError, sqlite3.Error) as exc:
         LOG.error("%s", exc)
         return 1
