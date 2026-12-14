@@ -372,7 +372,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_mapillary_uses_bounded_bbox_and_private_authorization(self):
         item = {
-            "id": "1234", "sequence": "sequence-id", "creator_username": "contributor",
+            "id": "1234", "sequence": "sequence-id", "creator": {"username": "contributor", "id": "5678"},
             "captured_at": 1603584000000, "is_pano": False, "compass_angle": 45,
             "geometry": {"type": "Point", "coordinates": [4.1, 45.1]},
             "thumb_1024_url": "https://scontent.example.fbcdn.net/example.jpg",
@@ -383,12 +383,15 @@ class IntegrationTests(unittest.TestCase):
         ):
             frame, image = street_sources.choose_mapillary(REGION, lambda _: False, Random(0), "fixture-token")
         self.assertEqual((frame.id, frame.sequence, image), ("mapillary:1234", "mapillary:sequence-id", PHOTO))
+        self.assertEqual(frame.author, "contributor")
         self.assertEqual(request.call_args.kwargs["authorization"], "OAuth fixture-token")
         self.assertNotIn("fixture-token", request.call_args.args[0])
-        west, south, east, north = map(float, parse_qs(urlsplit(request.call_args.args[0]).query)["bbox"][0].split(","))
+        params = parse_qs(urlsplit(request.call_args.args[0]).query)
+        self.assertIn("creator.username", params["fields"][0].split(","))
+        west, south, east, north = map(float, params["bbox"][0].split(","))
         self.assertLess((east - west) * (north - south), 0.01)
         self.assertIsNone(street_sources.read_mapillary({**item, "is_pano": True}, REGION))
-        self.assertIsNone(street_sources.read_mapillary({**item, "creator_username": ""}, REGION))
+        self.assertIsNone(street_sources.read_mapillary({**item, "creator": {"id": "5678"}}, REGION))
 
     def test_amsterdam_attribution_and_yandex_map_button(self):
         item = {
