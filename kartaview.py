@@ -6,6 +6,7 @@ from urllib.parse import urlencode, urlsplit
 
 from street_sources import (
     Frame, SourceError, SourceRateLimited, camera_heading, distance_meters, download_frame, fetch_json,
+    first_usable_frame, inside_region,
 )
 
 
@@ -162,3 +163,18 @@ def choose_kartaview(blocked, recent_regions, rng):
                     LOG.warning("%s: frame %s skipped (%s)", sector, frame.id, exc)
                     break
     raise SourceError("No unused, openly licensed KartaView frame found")
+
+
+def choose_kartaview_in_area(region, blocked, rng):
+    west, south, east, north = region.bbox
+    point = ((west + east) / 2, (south + north) / 2)
+    x, y = tile_at(*point, SECTOR_ZOOM)
+    sector = f"kartaview:{x}:{y}"
+
+    def in_area(item):
+        frame = read_frame(item, point, sector)
+        if frame and inside_region(region, frame.longitude, frame.latitude):
+            return frame
+        return None
+
+    return first_usable_frame(nearby_photos(*point), in_area, blocked, rng)

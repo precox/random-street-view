@@ -189,7 +189,7 @@ class SchedulerTests(unittest.TestCase):
                 (CHANNEL, old_day, FRAME.id, FRAME.sequence, REGION.key),
             )
 
-        def verify_history(regions, blocked, recent_regions):
+        def verify_history(regions, blocked, recent_regions, *, mapillary_token):
             self.assertTrue(blocked(FRAME))
             self.assertEqual(recent_regions, {REGION.key})
             raise SourceError("fixture exhausted")
@@ -315,14 +315,97 @@ class IntegrationTests(unittest.TestCase):
 
     def test_panoramax_is_used_when_kartaview_is_unavailable(self):
         with (
-            patch("poster.choose_kartaview", side_effect=SourceError("network down")) as global_source,
+            patch("poster.choose_kartaview_in_area", side_effect=SourceError("network down")) as local_kartaview,
             patch("poster.choose_panoramax", return_value=(FRAME, PHOTO)) as local_source,
+            patch("poster.choose_kartaview") as global_source,
             self.assertLogs("poster", "WARNING"),
         ):
-            result = poster.choose_frame([REGION], lambda frame: False, set(), Random(1))
-        global_source.assert_called_once()
+            result = poster.choose_frame([REGION], lambda frame: False, set(), Random(0))
+        global_source.assert_not_called()
+        local_kartaview.assert_called_once()
         local_source.assert_called_once()
         self.assertEqual(result, (FRAME, PHOTO))
+
+    def test_area_first_falls_back_to_commons_in_the_same_area(self):
+        recent = replace(REGION, key="recent")
+        with (
+            patch("poster.choose_kartaview_in_area", side_effect=SourceRateLimited("fixture")) as kartaview_route,
+            patch("poster.choose_panoramax", side_effect=SourceError("fixture")) as panoramax_route,
+            patch("poster.choose_mapillary", side_effect=SourceError("fixture")) as mapillary_route,
+            patch("poster.choose_commons", return_value=(FRAME, PHOTO)) as commons,
+            self.assertLogs("poster", "WARNING"),
+        ):
+            result = poster.choose_frame([recent, REGION], lambda frame: False, {"recent"}, Random(0),
+                                         mapillary_token="fixture-token")
+        self.assertEqual(result, (FRAME, PHOTO))
+        for request in (kartaview_route, mapillary_route, commons):
+            self.assertEqual(request.call_args.args[0], REGION)
+        self.assertEqual(panoramax_route.call_args.args[0], [REGION])
+
+    def test_commons_metadata_gates_license_subject_and_location(self):
+        page = {
+            "title": "File:Streets in zone 4.jpg", "pageid": 1234,
+            "coordinates": [{"lat": 45.1, "lon": 4.1, "primary": True, "globe": "earth"}],
+            "imageinfo": [{
+                "mime": "image/jpeg", "thumburl": "https://thumb.wikimedia.org/example.jpg",
+                "extmetadata": {key: {"value": value} for key, value in {
+                    "Attribution": "Example &amp; Author", "LicenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
+                    "DateTimeOriginal": "1937",
+                }.items()},
+            }],
+        }
+        frame = street_sources.read_commons(page, REGION)
+        self.assertEqual((frame.id, frame.license_id, frame.date), ("commons:1234", "CC-BY-SA-2.0", "1937"))
+        caption = poster.post_fields(frame, "")["caption"]
+        self.assertIn("1937\nPhoto by Example &amp; Author", caption)
+        self.assertIn("Streets in zone 4 (via Wikimedia Commons)", caption)
+        metadata = page["imageinfo"][0]["extmetadata"]
+        metadata["Artist"] = {"value": '<a href="https://www.geograph.org.uk/profile/10">Example Author</a>'}
+        metadata["Attribution"] = {"value": "<i>Old Road</i> by Example Author"}
+        mirror = street_sources.read_commons({**page, "title": "File:Old Road - geograph.org.uk - 1234.jpg"}, REGION)
+        self.assertEqual(mirror.viewer, "https://www.geograph.org.uk/photo/1234")
+        self.assertIn("Old Road by Example Author /", poster.post_fields(mirror, "")["caption"])
+        self.assertIsNone(street_sources.read_commons({**page, "title": "File:Street map.jpg"}, REGION))
+        self.assertIsNone(street_sources.read_commons({**page, "coordinates": []}, REGION))
+        page["imageinfo"][0]["extmetadata"]["LicenseUrl"]["value"] = "https://creativecommons.org/licenses/by-nc/4.0/"
+        self.assertIsNone(street_sources.read_commons(page, REGION))
+
+    def test_mapillary_uses_bounded_bbox_and_private_authorization(self):
+        item = {
+            "id": "1234", "sequence": "sequence-id", "creator_username": "contributor",
+            "captured_at": 1603584000000, "is_pano": False, "compass_angle": 45,
+            "geometry": {"type": "Point", "coordinates": [4.1, 45.1]},
+            "thumb_1024_url": "https://scontent.example.fbcdn.net/example.jpg",
+        }
+        with (
+            patch("street_sources.fetch_json", return_value={"data": [item]}) as request,
+            patch("street_sources.download_frame", return_value=PHOTO),
+        ):
+            frame, image = street_sources.choose_mapillary(REGION, lambda _: False, Random(0), "fixture-token")
+        self.assertEqual((frame.id, frame.sequence, image), ("mapillary:1234", "mapillary:sequence-id", PHOTO))
+        self.assertEqual(request.call_args.kwargs["authorization"], "OAuth fixture-token")
+        self.assertNotIn("fixture-token", request.call_args.args[0])
+        west, south, east, north = map(float, parse_qs(urlsplit(request.call_args.args[0]).query)["bbox"][0].split(","))
+        self.assertLess((east - west) * (north - south), 0.01)
+        self.assertIsNone(street_sources.read_mapillary({**item, "is_pano": True}, REGION))
+        self.assertIsNone(street_sources.read_mapillary({**item, "creator_username": ""}, REGION))
+
+    def test_amsterdam_attribution_and_yandex_map_button(self):
+        item = {
+            "pano_id": "recording_example",
+            "surface_type": "L",
+            "geometry": {"type": "Point", "coordinates": [4.1, 45.1]},
+            "timestamp": "2025-07-03T03:55:14Z",
+            "_links": {"equirectangular_small": {"href": "https://t1.data.amsterdam.nl/example.jpg"}},
+        }
+        frame = street_sources.read_amsterdam(item, REGION)
+        fields = poster.post_fields(replace(frame, yandex_panorama=True), "")
+        self.assertIn("View rendered from a 360° panorama.", fields["caption"])
+        self.assertIn("Photo by City of Amsterdam", fields["caption"])
+        self.assertIn("CC BY 4.0", fields["caption"])
+        button = json.loads(fields["reply_markup"])["inline_keyboard"][-1][0]
+        self.assertEqual(button["text"], "Panorama map on Yandex")
+        self.assertEqual(parse_qs(urlsplit(button["url"]).query)["l"], ["stv"])
 
 
 class KartaViewTests(unittest.TestCase):

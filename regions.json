@@ -52,5 +52,100 @@
     "title": "Freetown, Sierra Leone",
     "origin": "https://panoramax.koenhabets.nl",
     "bbox": [-13.31, 8.42, -13.18, 8.51]
+  },
+  {
+    "key": "amsterdam",
+    "title": "Amsterdam, Netherlands",
+    "bbox": [4.865, 52.350, 4.920, 52.387]
+  },
+  {
+    "key": "york",
+    "title": "York, United Kingdom",
+    "bbox": [-1.111, 53.946, -1.059, 53.975]
+  },
+  {
+    "key": "stutton",
+    "title": "Stutton, United Kingdom",
+    "bbox": [-1.369, 53.842, -1.329, 53.870]
+  },
+  {
+    "key": "galway",
+    "title": "Galway, Ireland",
+    "bbox": [-9.075, 53.259, -9.021, 53.289]
+  },
+  {
+    "key": "montreal",
+    "title": "Montréal, Canada",
+    "bbox": [-73.592, 45.491, -73.551, 45.535]
+  },
+  {
+    "key": "guatemala-city",
+    "title": "Guatemala City, Guatemala",
+    "bbox": [-90.54, 14.60, -90.50, 14.63]
+  },
+  {
+    "key": "valparaiso",
+    "title": "Valparaíso, Chile",
+    "bbox": [-71.644, -33.057, -71.603, -33.028]
+  },
+  {
+    "key": "dakar",
+    "title": "Dakar, Senegal",
+    "bbox": [-17.461, 14.659, -17.428, 14.704]
+  },
+  {
+    "key": "nairobi",
+    "title": "Nairobi, Kenya",
+    "bbox": [36.797, -1.304, 36.838, -1.272]
+  },
+  {
+    "key": "kathmandu",
+    "title": "Kathmandu, Nepal",
+    "bbox": [85.293, 27.694, 85.342, 27.733]
+  },
+  {
+    "key": "george-town",
+    "title": "George Town, Malaysia",
+    "bbox": [100.315, 5.401, 100.354, 5.432]
+  },
+  {
+    "key": "kyoto",
+    "title": "Kyoto, Japan",
+    "bbox": [135.740, 34.981, 135.784, 35.025]
+  },
+  {
+    "key": "wellington",
+    "title": "Wellington, New Zealand",
+    "bbox": [174.756, -41.310, 174.790, -41.278]
+  },
+  {
+    "key": "moscow",
+    "title": "Moscow, Russia",
+    "bbox": [37.587, 55.735, 37.660, 55.777],
+    "yandex_panorama": true
+  },
+  {
+    "key": "almaty",
+    "title": "Almaty, Kazakhstan",
+    "bbox": [76.911, 43.226, 76.975, 43.274],
+    "yandex_panorama": true
+  },
+  {
+    "key": "yerevan",
+    "title": "Yerevan, Armenia",
+    "bbox": [44.487, 40.161, 44.534, 40.195],
+    "yandex_panorama": true
+  },
+  {
+    "key": "tashkent",
+    "title": "Tashkent, Uzbekistan",
+    "bbox": [69.228, 41.287, 69.283, 41.335],
+    "yandex_panorama": true
+  },
+  {
+    "key": "istanbul",
+    "title": "Istanbul, Türkiye",
+    "bbox": [28.952, 41.001, 29.001, 41.034],
+    "yandex_panorama": true
   }
 ]

@@ -1,12 +1,14 @@
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from html import unescape
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import UUID
 
@@ -14,8 +16,21 @@ from uuid import UUID
 LOG = logging.getLogger(__name__)
 USER_AGENT = "RandomStreetView/1.0 (+https://github.com/precox/random-street-view)"
 LICENSES = {
-    "CC-BY-SA-4.0": ("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/"),
+    f"CC-{name}-{version}": (f"CC {name} {version}", f"https://creativecommons.org/licenses/{name.lower()}/{version}/")
+    for name in ("BY", "BY-SA") for version in ("2.0", "2.5", "3.0", "4.0")
 }
+LICENSES["CC0-1.0"] = ("CC0 1.0", "https://creativecommons.org/publicdomain/zero/1.0/")
+COMMONS = "https://commons.wikimedia.org"
+MAPILLARY_API = "https://graph.mapillary.com"
+AMSTERDAM_API = "https://api.data.amsterdam.nl/panorama"
+STREET_TITLE = re.compile(
+    r"\b(streets?|roads?|lanes?|avenues?|high\s*street|street\s+view|boulevard|"
+    r"calle|avenida|rua|rue|strasse|straße|streetview)\b", re.IGNORECASE,
+)
+NON_STREET_TITLE = re.compile(
+    r"\b(aerial|satellite|portrait|maps?|plans?|diagram|signs?|interior|protest|"
+    r"accident|selfie|logo|license plate|tombstone)\b", re.IGNORECASE,
+)
 GOOGLE_MAPS_PANO = "https://www.google.com/maps/@?"
 GOOGLE_METADATA = "https://maps.googleapis.com/maps/api/streetview/metadata?"
 IMAGE_LIMIT = 9_500_000
@@ -35,8 +50,9 @@ class SourceRateLimited(SourceError):
 class Region:
     key: str
     title: str
-    origin: str
+    origin: str | None
     bbox: tuple[float, float, float, float]
+    yandex_panorama: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,6 +70,11 @@ class Frame:
     image_url: str
     source_credit: str = "Panoramax"
     heading: float | None = None
+    work_title: str = ""
+    attribution_text: str = ""
+    viewer_label: str = "Keep exploring"
+    presentation_note: str = ""
+    yandex_panorama: bool = False
 
     @property
     def coordinates(self):
@@ -73,9 +94,14 @@ class Place:
     context: str = ""
 
 
-def fetch(url, *, limit):
+def fetch(url, *, limit, authorization=None, accept=None):
     try:
-        with urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=8) as response:
+        request = Request(url, headers={"User-Agent": USER_AGENT})
+        if accept:
+            request.add_header("Accept", accept)
+        if authorization:
+            request.add_unredirected_header("Authorization", authorization)
+        with urlopen(request, timeout=8) as response:
             data = response.read(limit + 1)
             content_type = response.headers.get_content_type()
     except HTTPError as exc:
@@ -92,8 +118,8 @@ def fetch(url, *, limit):
     return data, content_type
 
 
-def fetch_json(url):
-    data, _ = fetch(url, limit=8_000_000)
+def fetch_json(url, *, authorization=None, accept=None):
+    data, _ = fetch(url, limit=8_000_000, authorization=authorization, accept=accept)
     try:
         parsed = json.loads(data)
     except (UnicodeError, ValueError):
@@ -109,7 +135,8 @@ def load_regions(path: Path):
         west, south, east, north = map(float, row["bbox"])
         if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
             raise ValueError(f"Invalid bounding box for {row['key']}")
-        regions.append(Region(row["key"], row["title"], row["origin"], (west, south, east, north)))
+        regions.append(Region(row["key"], row["title"], row.get("origin"), (west, south, east, north),
+                              row.get("yandex_panorama") is True))
     if not regions or len({region.key for region in regions}) != len(regions):
         raise ValueError("Provide at least one region and use unique region keys")
     return regions
@@ -143,6 +170,206 @@ def camera_heading(value):
     if 0 <= degrees <= 360:
         return degrees % 360
     return None
+
+
+def inside_region(region, longitude, latitude):
+    west, south, east, north = region.bbox
+    return west <= longitude <= east and south <= latitude <= north
+
+
+def https_host(url):
+    if not isinstance(url, str):
+        return ""
+    parsed = urlsplit(url)
+    if parsed.scheme == "https" and parsed.netloc == parsed.hostname:
+        return parsed.hostname or ""
+    return ""
+
+
+def plain_metadata(value):
+    if not isinstance(value, str):
+        return ""
+    return " ".join(unescape(re.sub(r"<[^>]*>", " ", value)).split())
+
+
+def first_usable_frame(items, read, blocked, rng):
+    if not isinstance(items, list):
+        raise SourceError("Photo search did not return a list")
+    rng.shuffle(items)
+    downloads = 0
+    for item in items:
+        frame = read(item)
+        if frame is None or blocked(frame):
+            continue
+        downloads += 1
+        try:
+            return frame, download_frame(frame)
+        except SourceRateLimited:
+            raise
+        except SourceError as exc:
+            LOG.warning("Frame %s skipped (%s)", frame.id, exc)
+            if downloads >= 2:
+                break
+    raise SourceError("No unused, eligible photo in this area")
+
+
+def read_mapillary(item, region):
+    try:
+        photo_id = item["id"]
+        sequence = item["sequence"]
+        author = plain_metadata(item["creator_username"])
+        if not (isinstance(photo_id, str) and photo_id.isascii() and photo_id.isdecimal()
+                and isinstance(sequence, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sequence)
+                and 0 < len(author) <= 160 and item["is_pano"] is False):
+            return None
+        longitude, latitude = point(item["geometry"])
+        if not inside_region(region, longitude, latitude):
+            return None
+        image_url = item["thumb_1024_url"]
+        host = https_host(image_url)
+        if not (host.endswith(".fbcdn.net") or host == "images.mapillary.com"):
+            return None
+        captured_at = item["captured_at"]
+        if type(captured_at) is not int or captured_at <= 0:
+            return None
+        capture_date = datetime.fromtimestamp(captured_at / 1000, tz=timezone.utc).date().isoformat()
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
+        return None
+    return Frame(
+        id=f"mapillary:{photo_id}", sequence=f"mapillary:{sequence}", region_key=region.key, title=region.title,
+        author=author, license_id="CC-BY-SA-4.0", date=capture_date, longitude=longitude, latitude=latitude,
+        viewer=f"https://www.mapillary.com/app/?pKey={photo_id}&focus=photo",
+        image_url=image_url, source_credit="Mapillary", heading=camera_heading(item.get("compass_angle")),
+    )
+
+
+def choose_mapillary(region, blocked, rng, token):
+    west, south, east, north = region.bbox
+    half_width = min((east - west) / 2, 0.04)
+    half_height = min((north - south) / 2, 0.04)
+    longitude = rng.uniform(west + half_width, east - half_width)
+    latitude = rng.uniform(south + half_height, north - half_height)
+    bbox = (longitude - half_width, latitude - half_height, longitude + half_width, latitude + half_height)
+    query = urlencode({
+        "bbox": ",".join(f"{coordinate:.6f}" for coordinate in bbox), "limit": 35,
+        "fields": "id,sequence,creator_username,is_pano,geometry,thumb_1024_url,captured_at,compass_angle",
+    })
+    payload = fetch_json(f"{MAPILLARY_API}/images?{query}", authorization=f"OAuth {token}")
+    return first_usable_frame(payload.get("data"), lambda item: read_mapillary(item, region), blocked, rng)
+
+
+def commons_license(value):
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"https", "http"} or parsed.netloc != "creativecommons.org":
+        return None
+    path = re.sub(r"/(?:deed|legalcode)(?:\.[\w-]+)?/?\Z", "", parsed.path).rstrip("/")
+    return next((key for key, (_, url) in LICENSES.items() if urlsplit(url).path.rstrip("/") == path), None)
+
+
+def read_commons(page, region):
+    try:
+        title = page["title"].removeprefix("File:").rsplit(".", 1)[0].replace("_", " ")
+        geograph = re.fullmatch(r"(.+) - geograph\.org\.uk - ([0-9]{1,12})", title)
+        if geograph:
+            title = geograph[1]
+        categories = (category["title"].removeprefix("Category:") for category in page.get("categories", []))
+        if NON_STREET_TITLE.search(title) or not (
+            STREET_TITLE.search(title)
+            or any(re.match(r"^(street views?|streets|roads|lanes) (in|of)\b", name, re.I) for name in categories)
+        ):
+            return None
+        info = page["imageinfo"][0]
+        metadata = info["extmetadata"]
+
+        def value(key):
+            return plain_metadata(metadata.get(key, {}).get("value", ""))
+
+        license_id = commons_license(value("LicenseUrl"))
+        attribution = value("Attribution")
+        author = value("Artist") or attribution
+        if (info["mime"] != "image/jpeg" or not license_id or value("Restrictions")
+                or not 0 < len(author.encode("utf-8")) <= 160 or not 0 < len(title.encode("utf-8")) <= 120
+                or len(attribution.encode("utf-8")) > 240):
+            return None
+        coord = next((entry for entry in page["coordinates"] if entry.get("primary") is True
+                      and entry.get("globe") == "earth"), {})
+        longitude, latitude = float(coord["lon"]), float(coord["lat"])
+        if not inside_region(region, longitude, latitude):
+            return None
+        asset = info.get("thumburl") or info["url"]
+        if https_host(asset) not in {"upload.wikimedia.org", "thumb.wikimedia.org"}:
+            return None
+        page_id = page["pageid"]
+        if type(page_id) is not int or page_id <= 0:
+            return None
+        captured = re.fullmatch(r"(\d{4}(?:-\d{2}-\d{2})?)(?:[ T][\d:.+Z-]+)?", value("DateTimeOriginal"))
+        capture_date = captured[1] if captured else ""
+        if len(capture_date) == 10:
+            datetime.fromisoformat(capture_date)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
+    frame_id = f"commons:{page_id}"
+    viewer, source = f"{COMMONS}/?curid={page_id}", "Wikimedia Commons"
+    artist_markup = metadata.get("Artist", {}).get("value", "")
+    if (geograph and license_id == "CC-BY-SA-2.0" and isinstance(artist_markup, str)
+            and "https://www.geograph.org.uk/profile/" in artist_markup):
+        viewer, source = f"https://www.geograph.org.uk/photo/{geograph[2]}", "Geograph Britain and Ireland"
+    return Frame(
+        id=frame_id, sequence=frame_id, region_key=region.key, title=region.title, author=author,
+        license_id=license_id, date=capture_date, longitude=longitude, latitude=latitude,
+        viewer=viewer, image_url=asset, source_credit=source, work_title=title,
+        attribution_text=attribution if attribution != author else "", viewer_label="View original photo",
+    )
+
+
+def choose_commons(region, blocked, rng):
+    west, south, east, north = region.bbox
+    params = urlencode({
+        "action": "query", "format": "json", "formatversion": 2, "maxlag": 5,
+        "generator": "geosearch", "ggsbbox": f"{north}|{west}|{south}|{east}",
+        "ggsnamespace": 6, "ggslimit": 50, "ggsprimary": "primary",
+        "prop": "coordinates|imageinfo|categories", "cllimit": 25, "iiurlwidth": 1200,
+        "iiprop": "url|mime|extmetadata", "iiextmetadatalanguage": "en",
+        "iiextmetadatafilter": "Artist|Attribution|LicenseUrl|DateTimeOriginal|Restrictions",
+    })
+    query = fetch_json(f"{COMMONS}/w/api.php?{params}").get("query")
+    pages = query.get("pages", []) if isinstance(query, dict) else []
+    return first_usable_frame(pages, lambda page: read_commons(page, region), blocked, rng)
+
+
+def read_amsterdam(item, region):
+    try:
+        pano_id = item["pano_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", pano_id) or item["surface_type"] != "L":
+            return None
+        longitude, latitude = point(item["geometry"])
+        if not inside_region(region, longitude, latitude):
+            return None
+        capture_date = datetime.fromisoformat(item["timestamp"]).date().isoformat()
+        panorama_url = item["_links"]["equirectangular_small"]["href"]
+        if https_host(panorama_url) not in {f"t{number}.data.amsterdam.nl" for number in range(1, 5)}:
+            return None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    frame_id = f"amsterdam:{pano_id}"
+    return Frame(
+        id=frame_id, sequence=frame_id, region_key=region.key, title=region.title, author="City of Amsterdam",
+        license_id="CC-BY-4.0", date=capture_date, longitude=longitude, latitude=latitude,
+        viewer=panorama_url, image_url=f"{AMSTERDAM_API}/thumbnail/{pano_id}/",
+        source_credit="Amsterdam Open Panorama", presentation_note="View rendered from a 360° panorama.",
+        viewer_label="View source panorama",
+    )
+
+
+def choose_amsterdam(region, blocked, rng):
+    west, south, east, north = region.bbox
+    longitude = rng.uniform(west, east)
+    latitude = rng.uniform(south, north)
+    params = urlencode({"near": f"{longitude:.6f},{latitude:.6f}", "radius": 120})
+    payload = fetch_json(f"{AMSTERDAM_API}/panoramas/?{params}", accept="application/hal+json")
+    embedded = payload.get("_embedded")
+    items = embedded.get("panoramas", []) if isinstance(embedded, dict) else []
+    return first_usable_frame(items, lambda item: read_amsterdam(item, region), blocked, rng)
 
 
 def place_name(value):
@@ -210,7 +437,7 @@ def read_frame(item, region):
     try:
         properties = item["properties"]
         license_id = properties["license"]
-        if license_id not in LICENSES:
+        if license_id != "CC-BY-SA-4.0":
             return None
         picture_id = str(UUID(item["id"]))
         sequence = str(UUID(item["collection"]))
@@ -289,12 +516,16 @@ def choose_panoramax(regions, blocked, recent_regions, rng):
                 downloads += 1
                 try:
                     image = download_frame(frame)
+                except SourceRateLimited:
+                    raise
                 except SourceError as exc:
                     LOG.warning("%s: frame %s skipped (%s)", region.key, frame.id, exc)
                     if downloads >= 3:
                         break
                     continue
                 return frame, image
+        except SourceRateLimited:
+            raise
         except SourceError as exc:
             LOG.warning("%s: search unavailable (%s)", region.key, exc)
     raise SourceError("No unused, openly licensed street frame found")
