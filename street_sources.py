@@ -217,7 +217,7 @@ def read_mapillary(item, region):
     try:
         photo_id = item["id"]
         sequence = item["sequence"]
-        author = plain_metadata(item["creator_username"])
+        author = plain_metadata(item["creator"]["username"])
         if not (isinstance(photo_id, str) and photo_id.isascii() and photo_id.isdecimal()
                 and isinstance(sequence, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sequence)
                 and 0 < len(author) <= 160 and item["is_pano"] is False):
@@ -252,7 +252,7 @@ def choose_mapillary(region, blocked, rng, token):
     bbox = (longitude - half_width, latitude - half_height, longitude + half_width, latitude + half_height)
     query = urlencode({
         "bbox": ",".join(f"{coordinate:.6f}" for coordinate in bbox), "limit": 35,
-        "fields": "id,sequence,creator_username,is_pano,geometry,thumb_1024_url,captured_at,compass_angle",
+        "fields": "id,sequence,creator.username,is_pano,geometry,thumb_1024_url,captured_at,compass_angle",
     })
     payload = fetch_json(f"{MAPILLARY_API}/images?{query}", authorization=f"OAuth {token}")
     return first_usable_frame(payload.get("data"), lambda item: read_mapillary(item, region), blocked, rng)
