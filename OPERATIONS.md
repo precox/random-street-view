@@ -13,15 +13,18 @@ Each pair of slots has a 30-minute break between its intervals. The publisher sk
 
 ## Photo sources
 
-The publisher shuffles the configured areas and prioritizes areas outside the last two posts. It tries the available street-view sources in each area, followed by Wikimedia Commons if it finds no usable route frame. Each attempt checks up to two configured areas and falls back to global KartaView coverage if both are exhausted. A source that returns HTTP 429 is skipped for the rest of the attempt. [Area configuration](regions.json)
+The publisher shuffles the configured areas and prioritizes areas outside the last two posts. It tries the available street-view sources in each area, then looks for standalone photos in Geograph where enabled and Wikimedia Commons. Each attempt checks up to two configured areas and falls back to global KartaView coverage if both are exhausted. A source that returns HTTP 429 is skipped for the rest of the attempt. [Area configuration](regions.json)
 
 - **KartaView.** The publisher looks near the chosen area's center. The global fallback samples coarse sectors from the coverage map and checks up to four sectors and two points per sector. Eligible images are active public route photos that have undergone blur processing and carry a capture date and an author name. [Photo API](https://kartaview.org/doc/photos) · [Coverage map](https://kartaview.org/doc/maptiles-coverage) · [Terms of use](https://kartaview.org/terms)
 - **Panoramax.** Areas with a configured API origin use Panoramax. The publisher searches a random quarter of the area first and expands to the full area if necessary. A frame needs an author, a date, a flat JPEG, a CC BY-SA 4.0 license, and a neighboring frame from the same sequence 3–150 meters away. [Panoramax API](https://docs.panoramax.fr/backend/api/api/) · [Viewer URLs](https://docs.panoramax.fr/web-viewer/03_URL_settings/)
 - **Mapillary.** Set an application client token in `MAPILLARY_ACCESS_TOKEN` to enable the source. It searches a small bounding box within the chosen area and requires a flat frame with an author, capture date, and sequence ID. The caption credits the author and links to the frame in the Mapillary viewer. [Developer dashboard](https://www.mapillary.com/dashboard/developers) · [Image API](https://www.mapillary.com/developer/api-documentation/#image) · [Image license](https://help.mapillary.com/hc/en-us/articles/115001770409-CC-BY-SA-license-for-open-data)
+- **Geograph Britain and Ireland.** Set `GEOGRAPH_API_KEY` in the protected environment to enable direct catalog search in areas marked `geograph`. The publisher looks for road or street photos near the chosen area, checks the coordinates and photographer credit, and downloads the photo through the official API. It links to the original photo and credits it under CC BY-SA 2.0. [Geograph API](https://www.geograph.org.uk/help/api) · [Request an API key](https://www.geograph.org.uk/get-api-key.php)
 - **Wikimedia Commons.** The fallback uses GeoSearch and file metadata. It requires primary coordinates within the area, a JPEG, an author, and a recognized CC BY, CC BY-SA, or CC0 license URL for the file. It looks for a street or road in the file title or a street-view category and excludes subjects such as maps, aerial photos, and portraits. It includes licensed Geograph files imported into Commons, including photos from smaller places such as Stutton. [GeoSearch](https://www.mediawiki.org/wiki/API:Geosearch) · [File metadata](https://www.mediawiki.org/wiki/API:Imageinfo) · [Geograph licensing](https://www.geograph.org.uk/help/api)
 - **Amsterdam Open Panorama.** The Amsterdam area uses the city's API to download a flat rendering of a licensed street panorama. The caption credits the City of Amsterdam and links to the original 360° image. [Dataset and license](https://data.overheid.nl/dataset/a6504a84-170a-4b89-910d-7df7f0e60d5a) · [Panorama API](https://api.data.amsterdam.nl/panorama/)
 
-Image and sequence deduplication continues to use the same SQLite history. A standalone photo has its own sequence ID. Direct Geograph API access requires a separate key. Mapilio documents its imagery license and confirms API access for each data request. [Geograph API key](https://www.geograph.org.uk/get-api-key.php) · [Mapilio data access](https://mapilio.com/pricing)
+Image and sequence deduplication uses the same SQLite history. Geograph photos share an ID with their Commons imports. The publisher checks earlier Commons records for matching Geograph IDs before using a direct Geograph result.
+
+Mapilio confirms access and terms for individual data requests. Its team says it currently offers individual downloads through the viewer and is accepting requests for a public imagery API. [Mapilio data access](https://mapilio.com/pricing) · [Mapilio's API update](https://community.openstreetmap.org/t/mapilios-new-map-and-photo-viewer-are-in-beta-feedback-wanted/150374)
 
 ## Captions
 
@@ -39,7 +42,8 @@ To preview a post locally, use Python 3.12 and network access to the selected so
 
 ```sh
 python3 -B poster.py preview --source panoramax --region madrid --output /tmp/street-preview.jpg
-python3 -B poster.py preview --source commons --region stutton --output /tmp/geograph-preview.jpg
+python3 -B poster.py preview --source commons --region stutton --output /tmp/commons-preview.jpg
+python3 -B poster.py preview --source geograph --region stutton --output /tmp/geograph-preview.jpg
 python3 -B poster.py preview --source amsterdam --region amsterdam --output /tmp/amsterdam-preview.jpg
 python3 -B poster.py preview --source kartaview --output /tmp/street-world-preview.jpg
 python3.12 ci/check.py
