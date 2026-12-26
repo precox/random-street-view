@@ -21,14 +21,14 @@ from zoneinfo import ZoneInfo
 
 from kartaview import choose_kartaview, choose_kartaview_in_area
 from street_sources import (
-    LICENSES, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, SourceRateLimited, choose_amsterdam,
-    choose_commons, choose_geograph, choose_mapillary, choose_panoramax, commons_geograph_ids,
-    google_street_view, load_regions, reverse_place,
+    LICENSES, LOC_ARCHIVE, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, SourceRateLimited,
+    choose_amsterdam, choose_commons, choose_geograph, choose_loc_archive, choose_mapillary, choose_panoramax,
+    commons_geograph_ids, google_street_view, load_regions, reverse_place,
 )
 
 
 LOG = logging.getLogger(__name__)
-PHOTO_SOURCES = ("kartaview", "panoramax", "mapillary", "commons", "amsterdam", "geograph")
+PHOTO_SOURCES = ("kartaview", "panoramax", "mapillary", "commons", "amsterdam", "geograph", LOC_ARCHIVE)
 MOSCOW = ZoneInfo("Europe/Moscow")
 ROOT = Path(__file__).resolve().parent
 PUBLICATION_WINDOWS = (
@@ -155,6 +155,10 @@ def check_telegram(token, channel):
 
 def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, mapillary_token="", geograph_key="", area=None):
     rng = rng or random.SystemRandom()
+    if source == LOC_ARCHIVE:
+        if area is not None:
+            raise SourceError("The Library of Congress archive does not support a region filter")
+        return choose_loc_archive(blocked, rng)
     if source == "kartaview" and area is None:
         return choose_kartaview(blocked, recent_regions, rng)
     if source == "mapillary" and not mapillary_token:
@@ -172,7 +176,6 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, map
     areas = [
         region for region in regions
         if (area is None or region.key == area)
-        and (source != "panoramax" or region.origin)
         and (source != "amsterdam" or region.key == "amsterdam")
         and (source != "geograph" or region.geograph)
     ]
@@ -180,9 +183,7 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, map
     areas.sort(key=lambda region: region.key in recent_regions)
     rate_limited = set()
     for region in areas if source == "panoramax" else areas[:2]:
-        routes = ["kartaview"]
-        if region.origin:
-            routes.append("panoramax")
+        routes = ["kartaview", "panoramax"]
         if mapillary_token:
             routes.append("mapillary")
         if region.key == "amsterdam":
@@ -206,13 +207,23 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, map
                 LOG.warning("%s in %s: %s", name, region.key, exc)
             except SourceError as exc:
                 LOG.warning("%s in %s: %s", name, region.key, exc)
-    if not source and area is None and "kartaview" not in rate_limited:
-        return choose_kartaview(blocked, recent_regions, rng)
+    if not source and area is None:
+        fallbacks = []
+        if "kartaview" not in rate_limited:
+            fallbacks.append(("kartaview", lambda: choose_kartaview(blocked, recent_regions, rng)))
+        if LOC_ARCHIVE not in recent_regions:
+            fallbacks.append((LOC_ARCHIVE, lambda: choose_loc_archive(blocked, rng)))
+        rng.shuffle(fallbacks)
+        for name, choose in fallbacks:
+            try:
+                return choose()
+            except SourceError as exc:
+                LOG.warning("%s fallback: %s", name, exc)
     raise SourceError("No unused, openly licensed street frame found")
 
 
 def place_for_publication(db, frame, endpoint, day, slot):
-    if not endpoint:
+    if not endpoint or frame.coordinates is None:
         return None
     key = (endpoint, frame.coordinates)
     cached = db.execute(
@@ -241,7 +252,11 @@ def post_fields(frame, place=None, *, google_key=""):
         # Photon labels in the cache can include an intermediate state.
         names = place.title.split(", ")
         title = ", ".join((names[0], names[-1])) if len(names) == 3 else place.title
-    location = f'<b><a href="{escape(frame.map_url, quote=True)}">{escape(title)}</a></b>'
+    escaped_title = escape(title)
+    map_url = frame.map_url
+    if map_url:
+        escaped_title = f'<a href="{escape(map_url, quote=True)}">{escaped_title}</a>'
+    location = f"<b>{escaped_title}</b>"
     if frame.date:
         location += f" · {escape(frame.date[:4])}"
 
@@ -262,7 +277,7 @@ def post_fields(frame, place=None, *, google_key=""):
     google_url = google_street_view(frame, google_key)
     if google_url:
         buttons.append([{"text": "Nearby on Google Street View", "url": google_url}])
-    if frame.yandex_panorama:
+    if frame.yandex_panorama and map_url:
         query = urlencode({"ll": f"{frame.longitude:.7f},{frame.latitude:.7f}", "z": 17, "l": "stv"})
         buttons.append([{"text": "Panorama map on Yandex", "url": f"https://yandex.com/maps/?{query}"}])
     if buttons:

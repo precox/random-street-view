@@ -21,13 +21,44 @@ LICENSES = {
     for name in ("BY", "BY-SA") for version in ("2.0", "2.5", "3.0", "4.0")
 }
 LICENSES["CC0-1.0"] = ("CC0 1.0", "https://creativecommons.org/publicdomain/zero/1.0/")
+ETALAB_LICENSE = "etalab-2.0"
+LOC_RIGHTS = "loc-margolies"
+LICENSES[ETALAB_LICENSE] = ("Open Licence 2.0", "https://www.data.gouv.fr/pages/legal/licences/etalab-2-0")
+LICENSES[LOC_RIGHTS] = ("No known restrictions", "https://www.loc.gov/rr/print/res/723_marg.html")
 COMMONS = "https://commons.wikimedia.org"
 MAPILLARY_API = "https://graph.mapillary.com"
 AMSTERDAM_API = "https://api.data.amsterdam.nl/panorama"
+PANORAMAX_FEDERATION = "https://api.panoramax.xyz"
+PANORAMAX_IGN = "https://panoramax.ign.fr"
 GEOGRAPH_API = "https://api.geograph.org.uk"
 GEOGRAPH = "https://www.geograph.org.uk"
 GEOGRAPH_CREDIT = "Geograph Britain and Ireland"
 GEOGRAPH_MIRROR_TITLE = re.compile(r"(.+) - geograph\.org\.uk - ([0-9]{1,12})")
+LOC_ARCHIVE = "library-of-congress"
+# Item IDs, years and localities are from the LC Labs Free to Use and Reuse export.
+# All entries are by John Margolies and have the Roadside America rights notice.
+LOC_STREET_PHOTOS = (
+    ("2017703180", "1976", "Solvang, California"),
+    ("2017707191", "2003", "Tacoma, Washington"),
+    ("2017702799", "2003", "Stillwater, Minnesota"),
+    ("2017712189", "1978", "Wildwood, New Jersey"),
+    ("2017702797", "1991", "Raton, New Mexico"),
+    ("2017702877", "2003", "Winslow, Arizona"),
+    ("2017703104", "1986", "Galveston, Texas"),
+    ("2017703761", "1976", "Walton, New York"),
+    ("2017708008", "1987", "Great Falls, Montana"),
+    ("2017702576", "1979", "Shreveport, Louisiana"),
+    ("2017703991", "1977", "Kenosha, Wisconsin"),
+    ("2017702210", "1980", "Aspen Park, Colorado"),
+    ("2017703606", "1995", "Watertown, New York"),
+    ("2017703410", "2004", "Post Falls, Idaho"),
+    ("2017702306", "2004", "Cottonwood, Idaho"),
+    ("2017710605", "1979", "Oklahoma City, Oklahoma"),
+    ("2017709668", "1980", "Billings, Montana"),
+    ("2017709344", "1986", "Detroit, Michigan"),
+    ("2017703865", "1987", "Chinook, Montana"),
+    ("2017703861", "1984", "Minneapolis, Minnesota"),
+)
 STREET_TITLE = re.compile(
     r"\b(streets?|roads?|lanes?|avenues?|high\s*street|street\s+view|boulevard|"
     r"calle|avenida|rua|rue|strasse|straße|streetview)\b", re.IGNORECASE,
@@ -78,8 +109,8 @@ class Frame:
     author: str
     license_id: str
     date: str
-    longitude: float
-    latitude: float
+    longitude: float | None
+    latitude: float | None
     viewer: str
     image_url: str
     source_credit: str = "Panoramax"
@@ -92,10 +123,14 @@ class Frame:
 
     @property
     def coordinates(self):
+        if self.latitude is None or self.longitude is None:
+            return None
         return f"{self.latitude:.7f},{self.longitude:.7f}"
 
     @property
     def map_url(self):
+        if self.latitude is None or self.longitude is None:
+            return None
         return (
             f"https://www.openstreetmap.org/?mlat={self.latitude:.7f}&mlon={self.longitude:.7f}"
             f"#map=17/{self.latitude:.7f}/{self.longitude:.7f}"
@@ -233,6 +268,20 @@ def first_usable_frame(items, read, blocked, rng, *, prepare=None):
     raise SourceError("No unused, eligible photo in this area")
 
 
+def choose_loc_archive(blocked, rng):
+    frames = [
+        Frame(
+            id=f"loc:{item_id}", sequence=f"loc:{item_id}", region_key=LOC_ARCHIVE,
+            title=f"{locality}, USA", author="John Margolies", license_id=LOC_RIGHTS, date=year,
+            longitude=None, latitude=None, viewer=f"https://www.loc.gov/item/{item_id}/",
+            image_url=f"https://data.labs.loc.gov/free-to-use/data/{item_id}_1.jpg",
+            source_credit="Library of Congress",
+        )
+        for item_id, year, locality in LOC_STREET_PHOTOS
+    ]
+    return first_usable_frame(frames, lambda frame: frame, blocked, rng)
+
+
 def read_mapillary(item, region):
     try:
         photo_id = item["id"]
@@ -283,7 +332,9 @@ def commons_license(value):
     if parsed.scheme not in {"https", "http"} or parsed.netloc != "creativecommons.org":
         return None
     path = re.sub(r"/(?:deed|legalcode)(?:\.[\w-]+)?/?\Z", "", parsed.path).rstrip("/")
-    return next((key for key, (_, url) in LICENSES.items() if urlsplit(url).path.rstrip("/") == path), None)
+    return next(
+        (key for key, (_, url) in LICENSES.items() if url.rstrip("/") == f"https://creativecommons.org{path}"), None,
+    )
 
 
 def read_commons(page, region):
@@ -501,6 +552,8 @@ def named_street(feature, properties, frame):
 
 
 def reverse_place(frame, endpoint):
+    if frame.coordinates is None:
+        return None
     params = urlencode({
         "lat": f"{frame.latitude:.7f}", "lon": f"{frame.longitude:.7f}",
         "lang": "en", "limit": 1, "radius": 1,
@@ -545,7 +598,13 @@ def read_frame(item, region):
     try:
         properties = item["properties"]
         license_id = properties["license"]
-        if license_id != "CC-BY-SA-4.0":
+        source_credit = "Panoramax"
+        presentation_note = ""
+        if license_id == ETALAB_LICENSE and region.origin == PANORAMAX_IGN:
+            updated = datetime.fromisoformat(properties["updated"]).date().isoformat()
+            source_credit = "Panoramax IGN"
+            presentation_note = f"Updated {updated}"
+        elif license_id != "CC-BY-SA-4.0":
             return None
         picture_id = str(UUID(item["id"]))
         sequence = str(UUID(item["collection"]))
@@ -578,13 +637,25 @@ def read_frame(item, region):
             author=" ".join(author.split()), license_id=license_id, date=recorded.date().isoformat(),
             longitude=longitude, latitude=latitude, viewer=f"{region.origin}/?{query}",
             image_url=f"{region.origin}/api/pictures/{picture_id}/sd.jpg",
-            heading=camera_heading(properties.get("view:azimuth")),
+            source_credit=source_credit, heading=camera_heading(properties.get("view:azimuth")),
+            presentation_note=presentation_note,
         )
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
 
 
-def find_frames(region, rng):
+def federated_origin(item):
+    # The catalog assigns the via link to the instance from which it harvested the item.
+    for link in item.get("links", []):
+        if link.get("rel") == "via":
+            href = link.get("href")
+            host = https_host(href)
+            if host and href.rstrip("/") == f"https://{host}":
+                return f"https://{host}"
+    return None
+
+
+def find_frames(region, origin, rng):
     west, south, east, north = region.bbox
     mid_lon = (west + east) / 2
     mid_lat = (south + north) / 2
@@ -593,12 +664,22 @@ def find_frames(region, rng):
     seen = set()
     for bbox in ((left, bottom, right, top), region.bbox):
         query = urlencode({"bbox": ",".join(map(str, bbox)), "limit": 35})
-        items = fetch_json(f"{region.origin}/api/search?{query}").get("features")
+        items = fetch_json(f"{origin}/api/search?{query}").get("features")
         if not isinstance(items, list):
             raise SourceError("Panoramax did not return a feature collection")
         rng.shuffle(items)
         for item in items:
-            frame = read_frame(item, region)
+            try:
+                host_origin = federated_origin(item) if origin == PANORAMAX_FEDERATION else origin
+                if not host_origin:
+                    continue
+                frame = read_frame(item, replace(region, origin=host_origin))
+                if frame and origin == PANORAMAX_FEDERATION:
+                    asset_url = item["assets"]["sd"].get("href")
+                    if https_host(asset_url) == https_host(host_origin):
+                        frame = replace(frame, image_url=asset_url)
+            except (AttributeError, TypeError, ValueError):
+                continue
             if frame and frame.id not in seen:
                 seen.add(frame.id)
                 yield frame
@@ -606,7 +687,11 @@ def find_frames(region, rng):
 
 def download_frame(frame):
     image, content_type = fetch(frame.image_url, limit=IMAGE_LIMIT)
-    if content_type != "image/jpeg" or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
+    accepted_types = {"image/jpeg"}
+    if frame.region_key == LOC_ARCHIVE:
+        # LC Labs serves its JPEG package files as generic binary downloads.
+        accepted_types.update(("binary/octet-stream", "application/octet-stream"))
+    if content_type not in accepted_types or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
         raise SourceError("Asset is not a complete JPEG")
     return image
 
@@ -617,33 +702,42 @@ def choose_panoramax(regions, blocked, recent_regions, rng):
     order.sort(key=lambda region: region.key in recent_regions)
     for region in order:
         downloads = 0
-        try:
-            for frame in find_frames(region, rng):
-                if blocked(frame):
-                    continue
-                downloads += 1
-                try:
-                    image = download_frame(frame)
-                except SourceRateLimited:
-                    raise
-                except SourceError as exc:
-                    LOG.warning("%s: frame %s skipped (%s)", region.key, frame.id, exc)
-                    if downloads >= 3:
-                        break
-                    continue
-                return frame, image
-        except SourceRateLimited:
-            raise
-        except SourceError as exc:
-            LOG.warning("%s: search unavailable (%s)", region.key, exc)
+        seen = set()
+        origins = (region.origin, PANORAMAX_FEDERATION) if region.origin else (PANORAMAX_FEDERATION,)
+        for origin in origins:
+            try:
+                for frame in find_frames(region, origin, rng):
+                    if frame.id in seen or blocked(frame):
+                        continue
+                    seen.add(frame.id)
+                    downloads += 1
+                    try:
+                        image = download_frame(frame)
+                    except SourceRateLimited:
+                        raise
+                    except SourceError as exc:
+                        LOG.warning("%s: frame %s skipped (%s)", region.key, frame.id, exc)
+                        if downloads >= 3:
+                            break
+                        continue
+                    return frame, image
+            except SourceRateLimited:
+                raise
+            except SourceError as exc:
+                LOG.warning("%s: search unavailable (%s)", region.key, exc)
+            if downloads >= 3:
+                break
     raise SourceError("No unused, openly licensed street frame found")
 
 
 def google_street_view(frame, api_key):
-    params = {"api": 1, "map_action": "pano", "viewpoint": frame.coordinates}
+    coordinates = frame.coordinates
+    if coordinates is None:
+        return None
+    params = {"api": 1, "map_action": "pano", "viewpoint": coordinates}
     if api_key:
         try:
-            metadata = fetch_json(GOOGLE_METADATA + urlencode({"location": frame.coordinates, "key": api_key}))
+            metadata = fetch_json(GOOGLE_METADATA + urlencode({"location": coordinates, "key": api_key}))
         except SourceError:
             LOG.warning("Google Street View metadata is unavailable")
             return None
