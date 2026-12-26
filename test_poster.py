@@ -245,6 +245,63 @@ class IntegrationTests(unittest.TestCase):
         item["properties"]["license"] = "proprietary"
         self.assertIsNone(street_sources.read_frame(item, REGION))
 
+    def test_panoramax_federation_uses_the_original_instance_after_local_failure(self):
+        item = {
+            "id": FRAME.id,
+            "collection": FRAME.sequence,
+            "geometry": {"type": "Point", "coordinates": [4.1, 45.1]},
+            "links": [
+                {"rel": "via", "href": street_sources.PANORAMAX_IGN},
+                {"rel": "next", "geometry": {"type": "Point", "coordinates": [4.1, 45.1001]}},
+            ],
+            "assets": {"sd": {"type": "image/jpeg", "href": f"{street_sources.PANORAMAX_IGN}/derivates/sd.jpg"}},
+            "properties": {
+                "license": "etalab-2.0",
+                "geovisio:producer": FRAME.author,
+                "datetime": "2026-04-04T13:00:00+00:00",
+                "updated": "2026-04-05T13:00:00+00:00",
+            },
+        }
+        with (
+            patch("street_sources.fetch_json", side_effect=[SourceError("local offline"), {"features": [item]}])
+            as request,
+            patch("street_sources.download_frame", return_value=PHOTO) as download,
+            self.assertLogs("street_sources", "WARNING"),
+        ):
+            frame, image = poster.choose_frame([REGION], lambda _: False, set(), Random(0), source="panoramax")
+        self.assertTrue(request.call_args_list[0].args[0].startswith(f"{REGION.origin}/api/search?"))
+        self.assertTrue(request.call_args_list[1].args[0].startswith(f"{street_sources.PANORAMAX_FEDERATION}/api/search?"))
+        self.assertEqual(frame.image_url, f"{street_sources.PANORAMAX_IGN}/derivates/sd.jpg")
+        self.assertTrue(frame.viewer.startswith(f"{street_sources.PANORAMAX_IGN}/?pic="))
+        download.assert_called_once_with(frame)
+        self.assertEqual(image, PHOTO)
+        self.assertIn("Panoramax IGN</a>", poster.post_fields(frame)["caption"])
+        self.assertIn("Open Licence 2.0</a> · Updated 2026-04-05", poster.post_fields(frame)["caption"])
+
+    def test_library_archive_is_a_global_fallback_with_no_implied_capture_point(self):
+        with (
+            patch("poster.choose_kartaview_in_area", side_effect=SourceError("empty")),
+            patch("poster.choose_panoramax", side_effect=SourceError("empty")),
+            patch("poster.choose_commons", side_effect=SourceError("empty")),
+            patch("poster.choose_kartaview", side_effect=SourceError("empty")),
+            patch("street_sources.fetch", return_value=(PHOTO, "binary/octet-stream")) as image_request,
+            patch("street_sources.fetch_json") as metadata,
+            self.assertLogs("poster", "WARNING"),
+        ):
+            frame, image = poster.choose_frame(
+                [REGION], lambda frame: frame.id != "loc:2017703180", set(), Random(0),
+            )
+            fields = poster.post_fields(frame, google_key="fixture-key")
+            self.assertIsNone(street_sources.reverse_place(frame, street_sources.PHOTON_REVERSE))
+        self.assertEqual((frame.id, frame.region_key, image), ("loc:2017703180", street_sources.LOC_ARCHIVE, PHOTO))
+        self.assertEqual(frame.image_url, "https://data.labs.loc.gov/free-to-use/data/2017703180_1.jpg")
+        image_request.assert_called_once_with(frame.image_url, limit=street_sources.IMAGE_LIMIT)
+        self.assertTrue(fields["caption"].startswith("<b>Solvang, California, USA</b> · 1976\nJohn Margolies · "))
+        self.assertIn('<a href="https://www.loc.gov/item/2017703180/">Library of Congress</a>', fields["caption"])
+        self.assertIn("No known restrictions</a>", fields["caption"])
+        self.assertNotIn("reply_markup", fields)
+        metadata.assert_not_called()
+
     def test_sendphoto_encodes_photo_source_and_panorama_buttons(self):
         class Response(io.BytesIO):
             code = 200
