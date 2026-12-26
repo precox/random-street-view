@@ -14,6 +14,7 @@ from http.client import HTTPException
 from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -21,7 +22,7 @@ from zoneinfo import ZoneInfo
 from kartaview import choose_kartaview, choose_kartaview_in_area
 from street_sources import (
     LICENSES, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, SourceRateLimited, choose_amsterdam,
-    choose_commons, choose_mapillary, choose_panoramax, load_regions, reverse_place,
+    choose_commons, choose_mapillary, choose_panoramax, google_street_view, load_regions, reverse_place,
 )
 
 
@@ -184,7 +185,7 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, map
                 continue
             try:
                 frame, image = providers[name](region)
-                return replace(frame, region_key=region.key), image
+                return replace(frame, region_key=region.key, yandex_panorama=region.yandex_panorama), image
             except SourceRateLimited as exc:
                 rate_limited.add(name)
                 LOG.warning("%s in %s: %s", name, region.key, exc)
@@ -218,7 +219,7 @@ def place_for_publication(db, frame, endpoint, day, slot):
     return place
 
 
-def post_fields(frame, place=None):
+def post_fields(frame, place=None, *, google_key=""):
     license_name, license_url = LICENSES[frame.license_id]
     title = frame.title
     if place:
@@ -241,7 +242,17 @@ def post_fields(frame, place=None):
         credits.append(escape(frame.presentation_note))
     if place:
         credits.append(f'© <a href="{OSM_CREDIT}">OpenStreetMap</a>')
-    return {"caption": location + "\n" + " · ".join(credits), "parse_mode": "HTML"}
+    fields = {"caption": location + "\n" + " · ".join(credits), "parse_mode": "HTML"}
+    buttons = []
+    google_url = google_street_view(frame, google_key)
+    if google_url:
+        buttons.append([{"text": "Nearby on Google Street View", "url": google_url}])
+    if frame.yandex_panorama:
+        query = urlencode({"ll": f"{frame.longitude:.7f},{frame.latitude:.7f}", "z": 17, "l": "stv"})
+        buttons.append([{"text": "Panorama map on Yandex", "url": f"https://yandex.com/maps/?{query}"}])
+    if buttons:
+        fields["reply_markup"] = json.dumps({"inline_keyboard": buttons})
+    return fields
 
 
 def next_slot(db, channel, now, launch):
@@ -301,7 +312,9 @@ def next_slot(db, channel, now, launch):
     ).fetchone()
 
 
-def publish_due(db, channel, token, regions, clock=None, *, photon_url="", launch=False, mapillary_token=""):
+def publish_due(
+    db, channel, token, regions, clock=None, *, photon_url="", launch=False, mapillary_token="", google_key="",
+):
     clock = clock or (lambda: datetime.now(MOSCOW))
     slot = next_slot(db, channel, clock().astimezone(MOSCOW), launch)
     if slot is None:
@@ -352,7 +365,7 @@ def publish_due(db, channel, token, regions, clock=None, *, photon_url="", launc
         LOG.warning("%s: %s. %s", day, exc, postpone(600))
         return
     place = place_for_publication(db, frame, photon_url, day, number)
-    fields = post_fields(frame, place)
+    fields = post_fields(frame, place, google_key=google_key)
     if clock().timestamp() >= window_end:
         with db:
             db.execute(
@@ -406,6 +419,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     token = os.environ.get("STREET_VIEW_BOT_TOKEN", "").strip()
     channel = os.environ.get("STREET_VIEW_CHAT_ID", "").strip()
+    google_key = os.environ.get("GOOGLE_STREET_VIEW_API_KEY", "").strip()
     mapillary_token = os.environ.get("MAPILLARY_ACCESS_TOKEN", "").strip()
     photon_url = os.environ.get("STREET_VIEW_PHOTON_URL", PHOTON_REVERSE).strip()
     try:
@@ -419,7 +433,7 @@ def main():
             with args.output.open("xb") as output:
                 output.write(image)
             place = reverse_place(frame, photon_url) if photon_url else None
-            print(json.dumps(post_fields(frame, place), indent=2, ensure_ascii=False))
+            print(json.dumps(post_fields(frame, place, google_key=google_key), indent=2, ensure_ascii=False))
             return
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not channel:
             parser.error("Set STREET_VIEW_BOT_TOKEN and STREET_VIEW_CHAT_ID")
@@ -440,7 +454,7 @@ def main():
                 db.executescript(SCHEMA)
                 publish_due(
                     db, channel, token, regions, photon_url=photon_url,
-                    launch=LAUNCH_REQUEST.exists(), mapillary_token=mapillary_token,
+                    launch=LAUNCH_REQUEST.exists(), mapillary_token=mapillary_token, google_key=google_key,
                 )
     except (OSError, ValueError, SourceError, TelegramError, sqlite3.Error) as exc:
         LOG.error("%s", exc)

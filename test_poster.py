@@ -1,4 +1,5 @@
 import io
+import json
 import sqlite3
 import unittest
 from dataclasses import replace
@@ -244,12 +245,12 @@ class IntegrationTests(unittest.TestCase):
         item["properties"]["license"] = "proprietary"
         self.assertIsNone(street_sources.read_frame(item, REGION))
 
-    def test_sendphoto_encodes_photo_and_clickable_source(self):
+    def test_sendphoto_encodes_photo_source_and_panorama_buttons(self):
         class Response(io.BytesIO):
             code = 200
 
         with patch("poster.urlopen", return_value=Response(b'{"ok":true,"result":{"message_id":9}}')) as send:
-            fields = poster.post_fields(FRAME)
+            fields = poster.post_fields(replace(FRAME, yandex_panorama=True))
             self.assertEqual(poster.telegram("fixture", "sendPhoto", {"chat_id": CHANNEL, **fields}, PHOTO),
                              {"message_id": 9})
         request = send.call_args.args[0]
@@ -263,20 +264,42 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(parts["chat_id"].decode(), CHANNEL)
         self.assertIn(f'A &amp; B · <a href="{escape(FRAME.viewer)}">Panoramax</a>', parts["caption"].decode())
         self.assertEqual(parts["parse_mode"], b"HTML")
-        self.assertNotIn("reply_markup", parts)
+        self.assertEqual(json.loads(parts["reply_markup"]), {"inline_keyboard": [
+            [{
+                "text": "Nearby on Google Street View",
+                "url": "https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=45.1000000%2C4.1000000",
+            }],
+            [{
+                "text": "Panorama map on Yandex",
+                "url": "https://yandex.com/maps/?ll=4.1000000%2C45.1000000&z=17&l=stv",
+            }],
+        ]})
+
+    def test_google_metadata_confirms_the_panorama_without_exposing_the_key(self):
+        with patch("street_sources.fetch_json", return_value={"status": "OK", "pano_id": "known-pano"}) as request:
+            fields = poster.post_fields(FRAME, google_key="fixture-key")
+        self.assertIn("maps.googleapis.com/maps/api/streetview/metadata?", request.call_args.args[0])
+        (row,) = json.loads(fields["reply_markup"])["inline_keyboard"]
+        (button,) = row
+        self.assertEqual(button["text"], "Nearby on Google Street View")
+        self.assertEqual(parse_qs(urlsplit(button["url"]).query)["pano"], ["known-pano"])
+        self.assertNotIn("fixture-key", fields["reply_markup"])
+        with patch("street_sources.fetch_json", return_value={"status": "ZERO_RESULTS"}):
+            self.assertNotIn("reply_markup", poster.post_fields(FRAME, google_key="fixture-key"))
+            fields = poster.post_fields(replace(FRAME, yandex_panorama=True), google_key="fixture-key")
+        self.assertEqual(json.loads(fields["reply_markup"])["inline_keyboard"][0][0]["text"],
+                         "Panorama map on Yandex")
 
     def test_metadata_caption_has_linked_place_year_and_credits(self):
         frame = replace(FRAME, heading=127.6, date="2020-10-25")
         place = Place("Ballari, Karnataka, India", "Taken near A & B Road.")
-        self.assertEqual(poster.post_fields(frame, place), {
-            "caption": (
-                f'<b><a href="{escape(frame.map_url)}">Ballari, India</a></b> · 2020\n'
-                f'A &amp; B · <a href="{escape(frame.viewer)}">Panoramax</a>'
-                ' · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>'
-                ' · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-            ),
-            "parse_mode": "HTML",
-        })
+        fields = poster.post_fields(frame, place)
+        self.assertEqual(fields["caption"], (
+            f'<b><a href="{escape(frame.map_url)}">Ballari, India</a></b> · 2020\n'
+            f'A &amp; B · <a href="{escape(frame.viewer)}">Panoramax</a>'
+            ' · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>'
+            ' · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+        ))
         fallback = poster.post_fields(replace(frame, date=""))["caption"]
         self.assertTrue(fallback.startswith(f'<b><a href="{escape(frame.map_url)}">São Tomé &lt;city&gt;</a></b>\n'))
         self.assertNotIn("OpenStreetMap</a>", fallback)
@@ -322,6 +345,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_area_first_falls_back_to_commons_in_the_same_area(self):
         recent = replace(REGION, key="recent")
+        region = replace(REGION, yandex_panorama=True)
         with (
             patch("poster.choose_kartaview_in_area", side_effect=SourceRateLimited("fixture")) as kartaview_route,
             patch("poster.choose_panoramax", side_effect=SourceError("fixture")) as panoramax_route,
@@ -329,12 +353,12 @@ class IntegrationTests(unittest.TestCase):
             patch("poster.choose_commons", return_value=(FRAME, PHOTO)) as commons,
             self.assertLogs("poster", "WARNING"),
         ):
-            result = poster.choose_frame([recent, REGION], lambda frame: False, {"recent"}, Random(0),
+            result = poster.choose_frame([recent, region], lambda frame: False, {"recent"}, Random(0),
                                          mapillary_token="fixture-token")
-        self.assertEqual(result, (FRAME, PHOTO))
+        self.assertEqual(result, (replace(FRAME, yandex_panorama=True), PHOTO))
         for request in (kartaview_route, mapillary_route, commons):
-            self.assertEqual(request.call_args.args[0], REGION)
-        self.assertEqual(panoramax_route.call_args.args[0], [REGION])
+            self.assertEqual(request.call_args.args[0], region)
+        self.assertEqual(panoramax_route.call_args.args[0], [region])
 
     def test_commons_metadata_gates_license_subject_and_location(self):
         page = {

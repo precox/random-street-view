@@ -29,9 +29,13 @@ The first line shows the place and the capture year when available. The place li
 
 The publisher makes at most one new Photon request per slot and caches the result in SQLite. If the lookup fails or returns no result, the caption uses the configured area name or the image coordinates from the global search. The default is Photon's public server for occasional requests. Set `STREET_VIEW_PHOTON_URL` to another compatible `/reverse` endpoint, or leave its value empty to disable geocoding. [Photon demo server usage](https://github.com/komoot/photon#demo-server)
 
+**Nearby on Google Street View** opens a Google Maps panorama near the capture coordinates when one is available. The link needs no key. With `GOOGLE_STREET_VIEW_API_KEY` set, the publisher includes the button only when Street View Metadata confirms a panorama. [Maps URLs](https://developers.google.com/maps/documentation/urls/get-started#displaying-a-street-view-panorama) · [Street View Metadata](https://developers.google.com/maps/documentation/streetview/metadata)
+
+**Panorama map on Yandex** opens the panorama coverage layer in the configured areas in Armenia, Kazakhstan, Russia, Türkiye, and Uzbekistan. [Yandex Maps panoramas](https://yandex.com/support/maps/en/concept/panoramas)
+
 ## Setup and local checks
 
-To preview a post locally, use Python 3.12 and network access to the selected source. The preview writes a JPG to a new path and prints the caption as JSON. It runs without contacting Telegram.
+To preview a post locally, use Python 3.12 and network access to the selected source. The preview writes a JPG to a new path and prints the caption and any buttons as JSON. It runs without contacting Telegram.
 
 ```sh
 python3 -B poster.py preview --source panoramax --region madrid --output /tmp/street-preview.jpg

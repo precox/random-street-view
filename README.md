@@ -8,11 +8,11 @@ An automated publisher for the Telegram channel [@random_street_view](https://t.
 2. When a slot is due, the publisher picks an area and looks for an eligible image across its available street-view sources. Wikimedia Commons supplies standalone street photos when the area has no usable route frame. The publication history prevents duplicate images and keeps each route out of rotation for seven days.
 3. The publisher sends the photo through the Telegram Bot API and records the message ID. If Telegram does not confirm the result, check the channel before retrying.
 
-Tap the place name to see the capture location on a map, or tap the source to open the original route, photo, or panorama. [Operations guide](OPERATIONS.md)
+Tap the place name to see the capture location on a map, or tap the source to open the original route, photo, or panorama. Buttons below the photo open nearby panorama coverage in Google Street View or Yandex Maps. [Operations guide](OPERATIONS.md)
 
 ## Local checks
 
-Use Python 3.12. The preview downloads one openly licensed image and prints its caption as JSON. A preview needs no Telegram token.
+Use Python 3.12. The preview downloads one openly licensed image and prints its caption and any buttons as JSON. A preview needs no Telegram token.
 
 ```sh
 python3 -B poster.py preview --source kartaview --output /tmp/street-preview.jpg
