@@ -8,9 +8,10 @@ from html import unescape
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from uuid import UUID
+from xml.etree import ElementTree
 
 
 LOG = logging.getLogger(__name__)
@@ -29,6 +30,10 @@ MAPILLARY_API = "https://graph.mapillary.com"
 AMSTERDAM_API = "https://api.data.amsterdam.nl/panorama"
 PANORAMAX_FEDERATION = "https://api.panoramax.xyz"
 PANORAMAX_IGN = "https://panoramax.ign.fr"
+GEOGRAPH_API = "https://api.geograph.org.uk"
+GEOGRAPH = "https://www.geograph.org.uk"
+GEOGRAPH_CREDIT = "Geograph Britain and Ireland"
+GEOGRAPH_MIRROR_TITLE = re.compile(r"(.+) - geograph\.org\.uk - ([0-9]{1,12})")
 LOC_ARCHIVE = "library-of-congress"
 # Item IDs, years and localities are from the LC Labs Free to Use and Reuse export.
 # All entries are by John Margolies and have the Roadside America rights notice.
@@ -77,6 +82,14 @@ class SourceRateLimited(SourceError):
     pass
 
 
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+NO_REDIRECT_OPENER = build_opener(NoRedirects)
+
+
 @dataclass(frozen=True)
 class Region:
     key: str
@@ -84,6 +97,7 @@ class Region:
     origin: str | None
     bbox: tuple[float, float, float, float]
     yandex_panorama: bool = False
+    geograph: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,6 +119,7 @@ class Frame:
     attribution_text: str = ""
     presentation_note: str = ""
     yandex_panorama: bool = False
+    legacy_commons_id: str = ""
 
     @property
     def coordinates(self):
@@ -128,14 +143,15 @@ class Place:
     context: str = ""
 
 
-def fetch(url, *, limit, authorization=None, accept=None):
+def fetch(url, *, limit, authorization=None, accept=None, allow_redirects=True):
     try:
         request = Request(url, headers={"User-Agent": USER_AGENT})
         if accept:
             request.add_header("Accept", accept)
         if authorization:
             request.add_unredirected_header("Authorization", authorization)
-        with urlopen(request, timeout=8) as response:
+        opener = urlopen if allow_redirects else NO_REDIRECT_OPENER.open
+        with opener(request, timeout=8) as response:
             data = response.read(limit + 1)
             content_type = response.headers.get_content_type()
     except HTTPError as exc:
@@ -152,8 +168,8 @@ def fetch(url, *, limit, authorization=None, accept=None):
     return data, content_type
 
 
-def fetch_json(url, *, authorization=None, accept=None):
-    data, _ = fetch(url, limit=8_000_000, authorization=authorization, accept=accept)
+def fetch_json(url, *, authorization=None, accept=None, allow_redirects=True):
+    data, _ = fetch(url, limit=8_000_000, authorization=authorization, accept=accept, allow_redirects=allow_redirects)
     try:
         parsed = json.loads(data)
     except (UnicodeError, ValueError):
@@ -172,6 +188,7 @@ def load_regions(path: Path):
         regions.append(Region(
             row["key"], row["title"], row.get("origin"), (west, south, east, north),
             yandex_panorama=row.get("yandex_panorama") is True,
+            geograph=row.get("geograph") is True,
         ))
     if not regions or len({region.key for region in regions}) != len(regions):
         raise ValueError("Provide at least one region and use unique region keys")
@@ -228,7 +245,7 @@ def plain_metadata(value):
     return " ".join(unescape(re.sub(r"<[^>]*>", " ", value)).split())
 
 
-def first_usable_frame(items, read, blocked, rng):
+def first_usable_frame(items, read, blocked, rng, *, prepare=None):
     if not isinstance(items, list):
         raise SourceError("Photo search did not return a list")
     rng.shuffle(items)
@@ -239,6 +256,8 @@ def first_usable_frame(items, read, blocked, rng):
             continue
         downloads += 1
         try:
+            if prepare:
+                frame = prepare(frame)
             return frame, download_frame(frame)
         except SourceRateLimited:
             raise
@@ -321,7 +340,7 @@ def commons_license(value):
 def read_commons(page, region):
     try:
         title = page["title"].removeprefix("File:").rsplit(".", 1)[0].replace("_", " ")
-        geograph = re.fullmatch(r"(.+) - geograph\.org\.uk - ([0-9]{1,12})", title)
+        geograph = GEOGRAPH_MIRROR_TITLE.fullmatch(title)
         if geograph:
             title = geograph[1]
         categories = (category["title"].removeprefix("Category:") for category in page.get("categories", []))
@@ -362,15 +381,18 @@ def read_commons(page, region):
         return None
     frame_id = f"commons:{page_id}"
     viewer, source = f"{COMMONS}/?curid={page_id}", "Wikimedia Commons"
+    legacy_commons_id = ""
     artist_markup = metadata.get("Artist", {}).get("value", "")
     if (geograph and license_id == "CC-BY-SA-2.0" and isinstance(artist_markup, str)
             and "https://www.geograph.org.uk/profile/" in artist_markup):
-        viewer, source = f"https://www.geograph.org.uk/photo/{geograph[2]}", "Geograph Britain and Ireland"
+        viewer, source = f"{GEOGRAPH}/photo/{geograph[2]}", GEOGRAPH_CREDIT
+        legacy_commons_id, frame_id = frame_id, f"geograph:{geograph[2]}"
     return Frame(
         id=frame_id, sequence=frame_id, region_key=region.key, title=region.title, author=author,
         license_id=license_id, date=capture_date, longitude=longitude, latitude=latitude,
         viewer=viewer, image_url=asset, source_credit=source, work_title=title,
         attribution_text=attribution if attribution != author else "",
+        legacy_commons_id=legacy_commons_id,
     )
 
 
@@ -387,6 +409,92 @@ def choose_commons(region, blocked, rng):
     query = fetch_json(f"{COMMONS}/w/api.php?{params}").get("query")
     pages = query.get("pages", []) if isinstance(query, dict) else []
     return first_usable_frame(pages, lambda page: read_commons(page, region), blocked, rng)
+
+
+def commons_geograph_ids(frame_ids):
+    page_ids = [frame_id.removeprefix("commons:") for frame_id in frame_ids]
+    query = urlencode({
+        "action": "query", "format": "json", "formatversion": 2, "maxlag": 5,
+        "prop": "info", "pageids": "|".join(page_ids),
+    })
+    result = fetch_json(f"{COMMONS}/w/api.php?{query}").get("query")
+    pages = result.get("pages") if isinstance(result, dict) else None
+    if not isinstance(pages, list):
+        raise SourceError("Could not check earlier Commons photo credits")
+    aliases = {}
+    for page in pages:
+        if not isinstance(page, dict) or type(page.get("pageid")) is not int:
+            continue
+        title = page.get("title", "").removeprefix("File:").rsplit(".", 1)[0].replace("_", " ")
+        match = GEOGRAPH_MIRROR_TITLE.fullmatch(title)
+        aliases[f"commons:{page['pageid']}"] = f"geograph:{match[2]}" if match else ""
+    if aliases.keys() != set(frame_ids):
+        raise SourceError("Commons did not identify every requested photo")
+    return aliases
+
+
+def read_geograph(item, region):
+    try:
+        photo_id = item["guid"]
+        if not re.fullmatch(r"[0-9]{1,12}", photo_id):
+            return None
+        title = plain_metadata(item["title"]).partition(" : ")[2]
+        author = plain_metadata(item["author"])
+        subject = f"{title} {plain_metadata(item.get('category'))}"
+        if (not STREET_TITLE.search(subject) or NON_STREET_TITLE.search(title)
+                or not 0 < len(title.encode("utf-8")) <= 120 or not 0 < len(author.encode("utf-8")) <= 160):
+            return None
+        longitude, latitude = float(item["long"]), float(item["lat"])
+        if not inside_region(region, longitude, latitude):
+            return None
+        captured = item.get("imageTaken")
+        capture_date = datetime.fromisoformat(captured).date().isoformat() if captured else ""
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+    frame_id = f"geograph:{photo_id}"
+    return Frame(
+        id=frame_id, sequence=frame_id, region_key=region.key, title=region.title,
+        author=author, license_id="CC-BY-SA-2.0", date=capture_date,
+        longitude=longitude, latitude=latitude, viewer=f"{GEOGRAPH}/photo/{photo_id}",
+        image_url="", source_credit=GEOGRAPH_CREDIT, work_title=title,
+    )
+
+
+def prepare_geograph(frame, key):
+    photo_id = frame.id.removeprefix("geograph:")
+    url = f"{GEOGRAPH_API}/api/photo/{photo_id}/{quote(key, safe='')}"
+    response, _ = fetch(url, limit=100_000, allow_redirects=False)
+    try:
+        detail = ElementTree.fromstring(response)
+        status = detail.find("status")
+        asset = detail.find("img")
+        if status is None or status.get("state") != "ok" or asset is None:
+            raise ValueError
+        if max(int(asset.get(dimension, "0")) for dimension in ("width", "height")) < 480:
+            raise ValueError
+        parsed = urlsplit(asset.get("src", ""))
+        asset_url = parsed._replace(scheme="https").geturl()
+        host = https_host(asset_url)
+        if parsed.scheme not in {"http", "https"} or not host.endswith(".geograph.org.uk"):
+            raise ValueError
+    except (ElementTree.ParseError, ValueError):
+        raise SourceError("Geograph did not provide a usable image") from None
+    return replace(frame, image_url=asset_url)
+
+
+def choose_geograph(region, blocked, rng, key):
+    west, south, east, north = region.bbox
+    latitude = (south + north) / 2
+    longitude = (west + east) / 2
+    query = urlencode({
+        "key": key, "format": "JSON", "location": f"{latitude:.6f},{longitude:.6f}",
+        "text": rng.choice(("road", "street")), "distance": 4, "perpage": 20,
+    })
+    payload = fetch_json(f"{GEOGRAPH_API}/syndicator.php?{query}", allow_redirects=False)
+    return first_usable_frame(
+        payload.get("items"), lambda item: read_geograph(item, region), blocked, rng,
+        prepare=lambda frame: prepare_geograph(frame, key),
+    )
 
 
 def read_amsterdam(item, region):

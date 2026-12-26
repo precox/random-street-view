@@ -22,13 +22,13 @@ from zoneinfo import ZoneInfo
 from kartaview import choose_kartaview, choose_kartaview_in_area
 from street_sources import (
     LICENSES, LOC_ARCHIVE, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, SourceRateLimited,
-    choose_amsterdam, choose_commons, choose_loc_archive, choose_mapillary, choose_panoramax,
-    google_street_view, load_regions, reverse_place,
+    choose_amsterdam, choose_commons, choose_geograph, choose_loc_archive, choose_mapillary, choose_panoramax,
+    commons_geograph_ids, google_street_view, load_regions, reverse_place,
 )
 
 
 LOG = logging.getLogger(__name__)
-PHOTO_SOURCES = ("kartaview", "panoramax", "mapillary", "commons", "amsterdam", LOC_ARCHIVE)
+PHOTO_SOURCES = ("kartaview", "panoramax", "mapillary", "commons", "amsterdam", "geograph", LOC_ARCHIVE)
 MOSCOW = ZoneInfo("Europe/Moscow")
 ROOT = Path(__file__).resolve().parent
 PUBLICATION_WINDOWS = (
@@ -76,6 +76,10 @@ CREATE VIEW IF NOT EXISTS publication_history AS
     SELECT channel, day, due_at, status, frame_id, sequence, region FROM slots
     UNION ALL
     SELECT channel, day, due_at, status, frame_id, sequence, region FROM publication_slots;
+CREATE TABLE IF NOT EXISTS commons_photo_aliases (
+    frame_id TEXT PRIMARY KEY,
+    geograph_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS place_cache (
     endpoint TEXT NOT NULL,
     coordinates TEXT NOT NULL,
@@ -149,7 +153,7 @@ def check_telegram(token, channel):
     return {"chat_id": chat["id"], "title": chat["title"], "bot": bot["username"]}
 
 
-def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, mapillary_token="", area=None):
+def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, mapillary_token="", geograph_key="", area=None):
     rng = rng or random.SystemRandom()
     if source == LOC_ARCHIVE:
         if area is not None:
@@ -159,17 +163,21 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, map
         return choose_kartaview(blocked, recent_regions, rng)
     if source == "mapillary" and not mapillary_token:
         raise SourceError("Set MAPILLARY_ACCESS_TOKEN to use Mapillary")
+    if source == "geograph" and not geograph_key:
+        raise SourceError("Set GEOGRAPH_API_KEY to use the Geograph API")
     providers = {
         "kartaview": lambda region: choose_kartaview_in_area(region, blocked, rng),
         "panoramax": lambda region: choose_panoramax([region], blocked, recent_regions, rng),
         "mapillary": lambda region: choose_mapillary(region, blocked, rng, mapillary_token),
         "amsterdam": lambda region: choose_amsterdam(region, blocked, rng),
+        "geograph": lambda region: choose_geograph(region, blocked, rng, geograph_key),
         "commons": lambda region: choose_commons(region, blocked, rng),
     }
     areas = [
         region for region in regions
         if (area is None or region.key == area)
         and (source != "amsterdam" or region.key == "amsterdam")
+        and (source != "geograph" or region.geograph)
     ]
     rng.shuffle(areas)
     areas.sort(key=lambda region: region.key in recent_regions)
@@ -181,7 +189,13 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, map
         if region.key == "amsterdam":
             routes.append("amsterdam")
         rng.shuffle(routes)
-        choices = [source] if source else [*routes, "commons"]
+        if source:
+            choices = [source]
+        else:
+            choices = routes
+            if geograph_key and region.geograph:
+                choices.append("geograph")
+            choices.append("commons")
         for name in choices:
             if name in rate_limited:
                 continue
@@ -328,8 +342,31 @@ def next_slot(db, channel, now, launch):
     ).fetchone()
 
 
+def geograph_history(db, channel):
+    history = (
+        "FROM publication_history AS history LEFT JOIN commons_photo_aliases AS aliases USING (frame_id) "
+        "WHERE history.channel = ? AND history.status IN ('sent', 'uncertain') "
+    )
+    pending = [row[0] for row in db.execute(
+        "SELECT DISTINCT history.frame_id " + history
+        + "AND history.frame_id LIKE 'commons:%' AND aliases.frame_id IS NULL ORDER BY history.frame_id LIMIT 51",
+        (channel,),
+    )]
+    if pending:
+        aliases = commons_geograph_ids(pending[:50])
+        with db:
+            db.executemany("INSERT OR REPLACE INTO commons_photo_aliases VALUES (?, ?)", aliases.items())
+        if len(pending) > 50:
+            raise SourceError("Checking earlier Commons posts before using the Geograph API")
+    return {row[0] for row in db.execute(
+        "SELECT DISTINCT aliases.geograph_id " + history + "AND aliases.geograph_id <> ''",
+        (channel,),
+    )}
+
+
 def publish_due(
-    db, channel, token, regions, clock=None, *, photon_url="", launch=False, mapillary_token="", google_key="",
+    db, channel, token, regions, clock=None, *,
+    photon_url="", launch=False, mapillary_token="", google_key="", geograph_key="",
 ):
     clock = clock or (lambda: datetime.now(MOSCOW))
     slot = next_slot(db, channel, clock().astimezone(MOSCOW), launch)
@@ -351,13 +388,22 @@ def publish_due(
         )
     }
 
+    legacy_geograph_ids = None
+
     def blocked(frame):
+        nonlocal legacy_geograph_ids
         if frame.sequence in recent_sequences:
             return True
-        return db.execute(
-            f"SELECT 1 FROM publication_history WHERE channel = ? AND frame_id = ? AND {active}",
-            (channel, frame.id),
-        ).fetchone() is not None
+        if db.execute(
+            f"SELECT 1 FROM publication_history WHERE channel = ? AND frame_id IN (?, ?) AND {active}",
+            (channel, frame.id, frame.legacy_commons_id),
+        ).fetchone():
+            return True
+        if not frame.id.startswith("geograph:") or frame.legacy_commons_id:
+            return False
+        if legacy_geograph_ids is None:
+            legacy_geograph_ids = geograph_history(db, channel)
+        return frame.id in legacy_geograph_ids
 
     def postpone(seconds, *, telegram_cooldown=False):
         retry_at = ceil(clock().timestamp()) + seconds
@@ -376,7 +422,9 @@ def publish_due(
         return "Retry scheduled." if status == "planned" else "Retry falls outside the publication window."
 
     try:
-        frame, image = choose_frame(regions, blocked, recent_regions, mapillary_token=mapillary_token)
+        frame, image = choose_frame(
+            regions, blocked, recent_regions, mapillary_token=mapillary_token, geograph_key=geograph_key,
+        )
     except SourceError as exc:
         LOG.warning("%s: %s. %s", day, exc, postpone(600))
         return
@@ -437,6 +485,7 @@ def main():
     channel = os.environ.get("STREET_VIEW_CHAT_ID", "").strip()
     google_key = os.environ.get("GOOGLE_STREET_VIEW_API_KEY", "").strip()
     mapillary_token = os.environ.get("MAPILLARY_ACCESS_TOKEN", "").strip()
+    geograph_key = os.environ.get("GEOGRAPH_API_KEY", "").strip()
     photon_url = os.environ.get("STREET_VIEW_PHOTON_URL", PHOTON_REVERSE).strip()
     try:
         if args.command == "preview":
@@ -444,7 +493,8 @@ def main():
             if args.region and not any(region.key == args.region for region in regions):
                 parser.error(f"unknown region: {args.region}")
             frame, image = choose_frame(
-                regions, lambda frame: False, set(), source=args.source, area=args.region, mapillary_token=mapillary_token,
+                regions, lambda frame: False, set(), source=args.source, area=args.region,
+                mapillary_token=mapillary_token, geograph_key=geograph_key,
             )
             with args.output.open("xb") as output:
                 output.write(image)
@@ -471,6 +521,7 @@ def main():
                 publish_due(
                     db, channel, token, regions, photon_url=photon_url,
                     launch=LAUNCH_REQUEST.exists(), mapillary_token=mapillary_token, google_key=google_key,
+                    geograph_key=geograph_key,
                 )
     except (OSError, ValueError, SourceError, TelegramError, sqlite3.Error) as exc:
         LOG.error("%s", exc)
