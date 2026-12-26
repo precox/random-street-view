@@ -31,8 +31,6 @@ NON_STREET_TITLE = re.compile(
     r"\b(aerial|satellite|portrait|maps?|plans?|diagram|signs?|interior|protest|"
     r"accident|selfie|logo|license plate|tombstone)\b", re.IGNORECASE,
 )
-GOOGLE_MAPS_PANO = "https://www.google.com/maps/@?"
-GOOGLE_METADATA = "https://maps.googleapis.com/maps/api/streetview/metadata?"
 IMAGE_LIMIT = 9_500_000
 PHOTON_REVERSE = "https://photon.komoot.io/reverse"
 OSM_CREDIT = "https://www.openstreetmap.org/copyright"
@@ -52,7 +50,6 @@ class Region:
     title: str
     origin: str | None
     bbox: tuple[float, float, float, float]
-    yandex_panorama: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,9 +69,7 @@ class Frame:
     heading: float | None = None
     work_title: str = ""
     attribution_text: str = ""
-    viewer_label: str = "Keep exploring"
     presentation_note: str = ""
-    yandex_panorama: bool = False
 
     @property
     def coordinates(self):
@@ -111,7 +106,7 @@ def fetch(url, *, limit, authorization=None, accept=None):
             raise SourceRateLimited("HTTP 429: source rate limit") from None
         raise SourceError(f"HTTP {status}") from None
     except (OSError, HTTPException) as exc:
-        # A Google request URL can contain a key. Keep it out of logs.
+        # Keep request URLs out of logs.
         raise SourceError(f"HTTP request failed ({type(exc).__name__})") from None
     if len(data) > limit:
         raise SourceError("HTTP response exceeded size limit")
@@ -135,8 +130,7 @@ def load_regions(path: Path):
         west, south, east, north = map(float, row["bbox"])
         if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
             raise ValueError(f"Invalid bounding box for {row['key']}")
-        regions.append(Region(row["key"], row["title"], row.get("origin"), (west, south, east, north),
-                              row.get("yandex_panorama") is True))
+        regions.append(Region(row["key"], row["title"], row.get("origin"), (west, south, east, north)))
     if not regions or len({region.key for region in regions}) != len(regions):
         raise ValueError("Provide at least one region and use unique region keys")
     return regions
@@ -318,7 +312,7 @@ def read_commons(page, region):
         id=frame_id, sequence=frame_id, region_key=region.key, title=region.title, author=author,
         license_id=license_id, date=capture_date, longitude=longitude, latitude=latitude,
         viewer=viewer, image_url=asset, source_credit=source, work_title=title,
-        attribution_text=attribution if attribution != author else "", viewer_label="View original photo",
+        attribution_text=attribution if attribution != author else "",
     )
 
 
@@ -356,8 +350,7 @@ def read_amsterdam(item, region):
         id=frame_id, sequence=frame_id, region_key=region.key, title=region.title, author="City of Amsterdam",
         license_id="CC-BY-4.0", date=capture_date, longitude=longitude, latitude=latitude,
         viewer=panorama_url, image_url=f"{AMSTERDAM_API}/thumbnail/{pano_id}/",
-        source_credit="Amsterdam Open Panorama", presentation_note="View rendered from a 360° panorama.",
-        viewer_label="View source panorama",
+        source_credit="Amsterdam Open Panorama", presentation_note="Panorama crop",
     )
 
 
@@ -529,21 +522,3 @@ def choose_panoramax(regions, blocked, recent_regions, rng):
         except SourceError as exc:
             LOG.warning("%s: search unavailable (%s)", region.key, exc)
     raise SourceError("No unused, openly licensed street frame found")
-
-
-def google_street_view(frame, api_key):
-    params = {"api": 1, "map_action": "pano", "viewpoint": frame.coordinates}
-    if api_key:
-        try:
-            metadata = fetch_json(GOOGLE_METADATA + urlencode({"location": frame.coordinates, "key": api_key}))
-        except SourceError:
-            LOG.warning("Google Street View metadata is unavailable")
-            return None
-        pano = metadata.get("pano_id")
-        status = metadata.get("status")
-        if status != "OK" or not isinstance(pano, str) or not pano:
-            if status not in {"ZERO_RESULTS", "NOT_FOUND"}:
-                LOG.warning("Google Street View metadata did not confirm a panorama")
-            return None
-        params["pano"] = pano
-    return GOOGLE_MAPS_PANO + urlencode(params)

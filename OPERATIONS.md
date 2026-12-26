@@ -25,17 +25,13 @@ Image and sequence deduplication continues to use the same SQLite history. A sta
 
 ## Captions
 
-The caption uses metadata from the photo source for its date, credit, license, and camera heading. It includes a capture date when the source provides one and gives the camera direction in English when the heading is valid. Photon receives the selected frame's coordinates and returns OpenStreetMap place names in English when available. If it finds a named street nearby, the caption mentions it in a short context line. OpenStreetMap data has its own credit line. [Photon API](https://github.com/komoot/photon/blob/master/docs/api-v1.md#reverse) · [OpenStreetMap attribution](https://www.openstreetmap.org/copyright)
+The first line shows the place and the capture year when available. The place links to the capture coordinates. The second line credits the author, links to the original route, photo, or panorama, and links to the license. It also credits OpenStreetMap when Photon supplies the place name. Photon requests English place names when available. [Photon API](https://github.com/komoot/photon/blob/master/docs/api-v1.md#reverse) · [OpenStreetMap attribution](https://www.openstreetmap.org/copyright)
 
 The publisher makes at most one new Photon request per slot and caches the result in SQLite. If the lookup fails or returns no result, the caption uses the configured area name or the image coordinates from the global search. The default is Photon's public server for occasional requests. Set `STREET_VIEW_PHOTON_URL` to another compatible `/reverse` endpoint, or leave its value empty to disable geocoding. [Photon demo server usage](https://github.com/komoot/photon#demo-server)
 
-The source button opens the original route, photo, or panorama. **View on map** opens the capture location. **Nearby on Google Street View** links to Google's Street View near the capture coordinates. The Maps URL works without a key. With `GOOGLE_STREET_VIEW_API_KEY` set, the publisher checks Street View Metadata and includes the button only when it confirms a panorama. The Street View Static API requires billing. The global price list includes 10,000 free static image events per month and lists metadata as a separate SKU with an unlimited free usage cap. Google's standard policies restrict exporting and republishing imagery outside the service. [Maps URLs](https://developers.google.com/maps/documentation/urls/get-started#displaying-a-street-view-panorama) · [Pricing](https://developers.google.com/maps/billing-and-pricing/pricing) · [Street View Static API policies](https://developers.google.com/maps/documentation/streetview/policies)
-
-**Panorama map on Yandex** opens the panorama coverage layer for the configured areas in Armenia, Kazakhstan, Russia, Türkiye, and Uzbekistan. The layer shows which streets have coverage. Yandex imagery stays in the Yandex viewer. [Panorama coverage](https://yandex.com/support/navigator/en/panoramas) · [Yandex Maps panoramas](https://yandex.com/support/maps/en/concept/panoramas)
-
 ## Setup and local checks
 
-To preview a post locally, use Python 3.12 and network access to the selected source. The preview writes a JPG to a new path and prints the caption and buttons as JSON. It runs without contacting Telegram.
+To preview a post locally, use Python 3.12 and network access to the selected source. The preview writes a JPG to a new path and prints the caption as JSON. It runs without contacting Telegram.
 
 ```sh
 python3 -B poster.py preview --source panoramax --region madrid --output /tmp/street-preview.jpg

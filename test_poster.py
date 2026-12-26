@@ -1,11 +1,11 @@
 import io
-import json
 import sqlite3
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta
 from email import policy
 from email.parser import BytesParser
+from html import escape
 from random import Random
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -39,7 +39,7 @@ class SchedulerTests(unittest.TestCase):
         self.send = self.enterContext(patch("poster.telegram", return_value={"message_id": 42}))
 
     def tick(self, *, launch=False):
-        poster.publish_due(self.db, CHANNEL, "fixture", [REGION], "", clock=lambda: self.now, launch=launch)
+        poster.publish_due(self.db, CHANNEL, "fixture", [REGION], clock=lambda: self.now, launch=launch)
 
     def slot(self, number=1):
         return self.db.execute(
@@ -203,12 +203,12 @@ class SchedulerTests(unittest.TestCase):
         self.due()
         with patch("poster.reverse_place", return_value=None) as lookup:
             poster.publish_due(
-                self.db, CHANNEL, "fixture", [REGION], "", clock=lambda: self.now,
+                self.db, CHANNEL, "fixture", [REGION], clock=lambda: self.now,
                 photon_url=street_sources.PHOTON_REVERSE,
             )
         lookup.assert_called_once_with(FRAME, street_sources.PHOTON_REVERSE)
         self.assertEqual(self.slot()[1:], ("sent", 42))
-        self.assertIn("Photo by A &amp; B", self.send.call_args.args[2]["caption"])
+        self.assertIn("\nA &amp; B · ", self.send.call_args.args[2]["caption"])
 
     def test_place_cache_reuses_results_and_limits_requests_per_slot(self):
         place = Place("Ballari, Karnataka, India", "Taken near Ballary Ring Road.")
@@ -244,22 +244,12 @@ class IntegrationTests(unittest.TestCase):
         item["properties"]["license"] = "proprietary"
         self.assertIsNone(street_sources.read_frame(item, REGION))
 
-    def test_google_metadata_adds_panorama_without_exposing_key(self):
-        with patch("street_sources.fetch_json", return_value={"status": "OK", "pano_id": "known-pano"}) as metadata:
-            url = street_sources.google_street_view(FRAME, "fixture-key")
-        self.assertIn("maps.googleapis.com/maps/api/streetview/metadata?", metadata.call_args.args[0])
-        params = parse_qs(urlsplit(url).query)
-        self.assertEqual(params["pano"], ["known-pano"])
-        self.assertNotIn("key", params)
-        with patch("street_sources.fetch_json", return_value={"status": "ZERO_RESULTS"}):
-            self.assertIsNone(street_sources.google_street_view(FRAME, "fixture-key"))
-
     def test_sendphoto_encodes_photo_and_clickable_source(self):
         class Response(io.BytesIO):
             code = 200
 
         with patch("poster.urlopen", return_value=Response(b'{"ok":true,"result":{"message_id":9}}')) as send:
-            fields = poster.post_fields(FRAME, "")
+            fields = poster.post_fields(FRAME)
             self.assertEqual(poster.telegram("fixture", "sendPhoto", {"chat_id": CHANNEL, **fields}, PHOTO),
                              {"message_id": 9})
         request = send.call_args.args[0]
@@ -271,21 +261,25 @@ class IntegrationTests(unittest.TestCase):
                  for part in message.iter_parts()}
         self.assertEqual(parts["photo"], PHOTO)
         self.assertEqual(parts["chat_id"].decode(), CHANNEL)
-        self.assertIn("A &amp; B", parts["caption"].decode())
-        self.assertEqual(json.loads(parts["reply_markup"])["inline_keyboard"][0][0]["url"], FRAME.viewer)
+        self.assertIn(f'A &amp; B · <a href="{escape(FRAME.viewer)}">Panoramax</a>', parts["caption"].decode())
+        self.assertEqual(parts["parse_mode"], b"HTML")
+        self.assertNotIn("reply_markup", parts)
 
-    def test_metadata_caption_is_english_and_has_separate_credits(self):
+    def test_metadata_caption_has_linked_place_year_and_credits(self):
         frame = replace(FRAME, heading=127.6, date="2020-10-25")
         place = Place("Ballari, Karnataka, India", "Taken near A & B Road.")
-        fields = poster.post_fields(frame, "", place)
-        self.assertIn("📍 <b>Ballari, Karnataka, India</b>", fields["caption"])
-        self.assertIn("Taken near A &amp; B Road. Camera facing southeast.", fields["caption"])
-        self.assertIn("25 October 2020\nPhoto by A &amp; B", fields["caption"])
-        self.assertIn("OpenStreetMap contributors", fields["caption"])
-        keyboard = json.loads(fields["reply_markup"])["inline_keyboard"]
-        self.assertEqual(keyboard[0][1]["text"], "View on map")
-        self.assertEqual(parse_qs(urlsplit(keyboard[0][1]["url"]).query)["mlat"], ["45.1000000"])
-        self.assertNotIn("OpenStreetMap contributors", poster.post_fields(FRAME, "")["caption"])
+        self.assertEqual(poster.post_fields(frame, place), {
+            "caption": (
+                f'<b><a href="{escape(frame.map_url)}">Ballari, India</a></b> · 2020\n'
+                f'A &amp; B · <a href="{escape(frame.viewer)}">Panoramax</a>'
+                ' · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>'
+                ' · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+            ),
+            "parse_mode": "HTML",
+        })
+        fallback = poster.post_fields(replace(frame, date=""))["caption"]
+        self.assertTrue(fallback.startswith(f'<b><a href="{escape(frame.map_url)}">São Tomé &lt;city&gt;</a></b>\n'))
+        self.assertNotIn("OpenStreetMap</a>", fallback)
 
     def test_reverse_place_adds_only_a_nearby_street(self):
         feature = {
@@ -356,15 +350,15 @@ class IntegrationTests(unittest.TestCase):
         }
         frame = street_sources.read_commons(page, REGION)
         self.assertEqual((frame.id, frame.license_id, frame.date), ("commons:1234", "CC-BY-SA-2.0", "1937"))
-        caption = poster.post_fields(frame, "")["caption"]
-        self.assertIn("1937\nPhoto by Example &amp; Author", caption)
+        caption = poster.post_fields(frame)["caption"]
+        self.assertIn(" · 1937\nExample &amp; Author", caption)
         self.assertIn("Streets in zone 4 (via Wikimedia Commons)", caption)
         metadata = page["imageinfo"][0]["extmetadata"]
         metadata["Artist"] = {"value": '<a href="https://www.geograph.org.uk/profile/10">Example Author</a>'}
         metadata["Attribution"] = {"value": "<i>Old Road</i> by Example Author"}
         mirror = street_sources.read_commons({**page, "title": "File:Old Road - geograph.org.uk - 1234.jpg"}, REGION)
         self.assertEqual(mirror.viewer, "https://www.geograph.org.uk/photo/1234")
-        self.assertIn("Old Road by Example Author /", poster.post_fields(mirror, "")["caption"])
+        self.assertIn("Old Road by Example Author ·", poster.post_fields(mirror)["caption"])
         self.assertIsNone(street_sources.read_commons({**page, "title": "File:Street map.jpg"}, REGION))
         self.assertIsNone(street_sources.read_commons({**page, "coordinates": []}, REGION))
         page["imageinfo"][0]["extmetadata"]["LicenseUrl"]["value"] = "https://creativecommons.org/licenses/by-nc/4.0/"
@@ -393,7 +387,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertIsNone(street_sources.read_mapillary({**item, "is_pano": True}, REGION))
         self.assertIsNone(street_sources.read_mapillary({**item, "creator": {"id": "5678"}}, REGION))
 
-    def test_amsterdam_attribution_and_yandex_map_button(self):
+    def test_amsterdam_attribution_links_to_the_original_panorama(self):
         item = {
             "pano_id": "recording_example",
             "surface_type": "L",
@@ -402,13 +396,12 @@ class IntegrationTests(unittest.TestCase):
             "_links": {"equirectangular_small": {"href": "https://t1.data.amsterdam.nl/example.jpg"}},
         }
         frame = street_sources.read_amsterdam(item, REGION)
-        fields = poster.post_fields(replace(frame, yandex_panorama=True), "")
-        self.assertIn("View rendered from a 360° panorama.", fields["caption"])
-        self.assertIn("Photo by City of Amsterdam", fields["caption"])
-        self.assertIn("CC BY 4.0", fields["caption"])
-        button = json.loads(fields["reply_markup"])["inline_keyboard"][-1][0]
-        self.assertEqual(button["text"], "Panorama map on Yandex")
-        self.assertEqual(parse_qs(urlsplit(button["url"]).query)["l"], ["stv"])
+        caption = poster.post_fields(frame)["caption"]
+        self.assertIn(
+            'City of Amsterdam · <a href="https://t1.data.amsterdam.nl/example.jpg">Amsterdam Open Panorama</a>',
+            caption,
+        )
+        self.assertIn('CC BY 4.0</a> · Panorama crop', caption)
 
 
 class KartaViewTests(unittest.TestCase):
@@ -439,7 +432,7 @@ class KartaViewTests(unittest.TestCase):
         self.assertEqual(frame.sequence, "kartaview:456")
         self.assertEqual(frame.heading, 127.6)
         self.assertEqual(frame.viewer, "https://kartaview.org/details/456/2")
-        self.assertIn("© Grab and KartaView Contributors", poster.post_fields(frame, "")["caption"])
+        self.assertIn("© Grab and KartaView Contributors", poster.post_fields(frame)["caption"])
         self.assertIsNone(kartaview.read_frame({**item, "heading": 999}, point, sector).heading)
         for change in (
             {"projection": "SPHERE"}, {"visibility": "private"},

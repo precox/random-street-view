@@ -121,31 +121,26 @@
   {
     "key": "moscow",
     "title": "Moscow, Russia",
-    "bbox": [37.587, 55.735, 37.660, 55.777],
-    "yandex_panorama": true
+    "bbox": [37.587, 55.735, 37.660, 55.777]
   },
   {
     "key": "almaty",
     "title": "Almaty, Kazakhstan",
-    "bbox": [76.911, 43.226, 76.975, 43.274],
-    "yandex_panorama": true
+    "bbox": [76.911, 43.226, 76.975, 43.274]
   },
   {
     "key": "yerevan",
     "title": "Yerevan, Armenia",
-    "bbox": [44.487, 40.161, 44.534, 40.195],
-    "yandex_panorama": true
+    "bbox": [44.487, 40.161, 44.534, 40.195]
   },
   {
     "key": "tashkent",
     "title": "Tashkent, Uzbekistan",
-    "bbox": [69.228, 41.287, 69.283, 41.335],
-    "yandex_panorama": true
+    "bbox": [69.228, 41.287, 69.283, 41.335]
   },
   {
     "key": "istanbul",
     "title": "Istanbul, Türkiye",
-    "bbox": [28.952, 41.001, 29.001, 41.034],
-    "yandex_panorama": true
+    "bbox": [28.952, 41.001, 29.001, 41.034]
   }
 ]
