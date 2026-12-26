@@ -14,7 +14,6 @@ from http.client import HTTPException
 from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -22,7 +21,7 @@ from zoneinfo import ZoneInfo
 from kartaview import choose_kartaview, choose_kartaview_in_area
 from street_sources import (
     LICENSES, OSM_CREDIT, PHOTON_REVERSE, Place, SourceError, SourceRateLimited, choose_amsterdam,
-    choose_commons, choose_mapillary, choose_panoramax, google_street_view, load_regions, reverse_place,
+    choose_commons, choose_mapillary, choose_panoramax, load_regions, reverse_place,
 )
 
 
@@ -37,11 +36,6 @@ PUBLICATION_WINDOWS = (
     (19 * 60 + 45, 21 * 60),
 )
 LAUNCH_REQUEST = Path("/run/random-street-view.launch")
-MONTHS = (
-    "January", "February", "March", "April", "May", "June", "July", "August",
-    "September", "October", "November", "December",
-)
-DIRECTIONS = ("north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS slots (
     channel TEXT NOT NULL,
@@ -190,7 +184,7 @@ def choose_frame(regions, blocked, recent_regions, rng=None, *, source=None, map
                 continue
             try:
                 frame, image = providers[name](region)
-                return replace(frame, region_key=region.key, yandex_panorama=region.yandex_panorama), image
+                return replace(frame, region_key=region.key), image
             except SourceRateLimited as exc:
                 rate_limited.add(name)
                 LOG.warning("%s in %s: %s", name, region.key, exc)
@@ -224,49 +218,30 @@ def place_for_publication(db, frame, endpoint, day, slot):
     return place
 
 
-def post_fields(frame, google_key, place=None):
+def post_fields(frame, place=None):
     license_name, license_url = LICENSES[frame.license_id]
-    parts = [f"📍 <b>{escape(place.title if place else frame.title)}</b>"]
-    context = [place.context] if place and place.context else []
-    if frame.presentation_note:
-        context.append(frame.presentation_note)
-    if frame.heading is not None:
-        direction = DIRECTIONS[int((frame.heading + 22.5) // 45) % len(DIRECTIONS)]
-        context.append(f"Camera facing {direction}.")
-    if context:
-        parts.append(escape(" ".join(context)))
-    recorded = frame.date
-    if len(recorded) == 10:
-        capture_date = date.fromisoformat(recorded)
-        recorded = f"{capture_date.day} {MONTHS[capture_date.month - 1]} {capture_date.year}"
-    credit = escape(frame.attribution_text or f"Photo by {frame.author}")
+    title = frame.title
+    if place:
+        # Photon labels in the cache can include an intermediate state.
+        names = place.title.split(", ")
+        title = ", ".join((names[0], names[-1])) if len(names) == 3 else place.title
+    location = f'<b><a href="{escape(frame.map_url, quote=True)}">{escape(title)}</a></b>'
+    if frame.date:
+        location += f" · {escape(frame.date[:4])}"
+
     source_text = frame.source_credit
     if frame.work_title and frame.work_title.casefold() not in frame.attribution_text.casefold():
         source_text = f"{frame.work_title} (via {source_text})"
-    photo_credit = (
-        f'{credit} / <a href="{escape(frame.viewer, quote=True)}">'
-        f'{escape(source_text)}</a> · <a href="{license_url}">{license_name}</a>'
-    )
-    if recorded:
-        photo_credit = f"{recorded}\n{photo_credit}"
+    credits = [
+        escape(frame.attribution_text or frame.author),
+        f'<a href="{escape(frame.viewer, quote=True)}">{escape(source_text)}</a>',
+        f'<a href="{license_url}">{license_name}</a>',
+    ]
+    if frame.presentation_note:
+        credits.append(escape(frame.presentation_note))
     if place:
-        photo_credit += f'\nPlace data © <a href="{OSM_CREDIT}">OpenStreetMap contributors</a>'
-    parts.append(photo_credit)
-    buttons = [[
-        {"text": frame.viewer_label, "url": frame.viewer},
-        {"text": "View on map", "url": frame.map_url},
-    ]]
-    google_url = google_street_view(frame, google_key)
-    if google_url:
-        buttons.append([{"text": "Nearby on Google Street View", "url": google_url}])
-    if frame.yandex_panorama:
-        query = urlencode({"ll": f"{frame.longitude:.7f},{frame.latitude:.7f}", "z": 17, "l": "stv"})
-        buttons.append([{"text": "Panorama map on Yandex", "url": f"https://yandex.com/maps/?{query}"}])
-    return {
-        "caption": "\n\n".join(parts),
-        "parse_mode": "HTML",
-        "reply_markup": json.dumps({"inline_keyboard": buttons}, ensure_ascii=False),
-    }
+        credits.append(f'© <a href="{OSM_CREDIT}">OpenStreetMap</a>')
+    return {"caption": location + "\n" + " · ".join(credits), "parse_mode": "HTML"}
 
 
 def next_slot(db, channel, now, launch):
@@ -326,7 +301,7 @@ def next_slot(db, channel, now, launch):
     ).fetchone()
 
 
-def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_url="", launch=False, mapillary_token=""):
+def publish_due(db, channel, token, regions, clock=None, *, photon_url="", launch=False, mapillary_token=""):
     clock = clock or (lambda: datetime.now(MOSCOW))
     slot = next_slot(db, channel, clock().astimezone(MOSCOW), launch)
     if slot is None:
@@ -377,7 +352,7 @@ def publish_due(db, channel, token, regions, google_key, clock=None, *, photon_u
         LOG.warning("%s: %s. %s", day, exc, postpone(600))
         return
     place = place_for_publication(db, frame, photon_url, day, number)
-    fields = post_fields(frame, google_key, place)
+    fields = post_fields(frame, place)
     if clock().timestamp() >= window_end:
         with db:
             db.execute(
@@ -431,7 +406,6 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     token = os.environ.get("STREET_VIEW_BOT_TOKEN", "").strip()
     channel = os.environ.get("STREET_VIEW_CHAT_ID", "").strip()
-    google_key = os.environ.get("GOOGLE_STREET_VIEW_API_KEY", "").strip()
     mapillary_token = os.environ.get("MAPILLARY_ACCESS_TOKEN", "").strip()
     photon_url = os.environ.get("STREET_VIEW_PHOTON_URL", PHOTON_REVERSE).strip()
     try:
@@ -445,7 +419,7 @@ def main():
             with args.output.open("xb") as output:
                 output.write(image)
             place = reverse_place(frame, photon_url) if photon_url else None
-            print(json.dumps(post_fields(frame, google_key, place), indent=2, ensure_ascii=False))
+            print(json.dumps(post_fields(frame, place), indent=2, ensure_ascii=False))
             return
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not channel:
             parser.error("Set STREET_VIEW_BOT_TOKEN and STREET_VIEW_CHAT_ID")
@@ -465,7 +439,7 @@ def main():
             with closing(sqlite3.connect(state / "poster.sqlite3")) as db:
                 db.executescript(SCHEMA)
                 publish_due(
-                    db, channel, token, regions, google_key, photon_url=photon_url,
+                    db, channel, token, regions, photon_url=photon_url,
                     launch=LAUNCH_REQUEST.exists(), mapillary_token=mapillary_token,
                 )
     except (OSError, ValueError, SourceError, TelegramError, sqlite3.Error) as exc:

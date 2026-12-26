@@ -1,6 +1,6 @@
 # Random Street View
 
-An automated publisher for the Telegram channel [@random_street_view](https://t.me/random_street_view). It posts up to four street and roadside photos a day, each with an English caption, capture date, photo credit, and a link to the original route. The place name and short caption use photo metadata and map data.
+An automated publisher for the Telegram channel [@random_street_view](https://t.me/random_street_view). It posts up to four street and roadside photos a day. Each photo has a short English caption with the place, capture year when available, and photo credit.
 
 ## How posting works
 
@@ -8,11 +8,11 @@ An automated publisher for the Telegram channel [@random_street_view](https://t.
 2. When a slot is due, the publisher picks an area and looks for an eligible image across its available street-view sources. Wikimedia Commons supplies standalone street photos when the area has no usable route frame. The publication history prevents duplicate images and keeps each route out of rotation for seven days.
 3. The publisher sends the photo through the Telegram Bot API and records the message ID. If Telegram does not confirm the result, check the channel before retrying.
 
-**Keep exploring** opens the original image, and **View on map** shows the exact coordinates. A post may also link to a Google Street View panorama nearby. [Operations guide](OPERATIONS.md)
+Tap the place name to see the capture location on a map, or tap the source to open the original route, photo, or panorama. [Operations guide](OPERATIONS.md)
 
 ## Local checks
 
-Use Python 3.12. The preview downloads one openly licensed image and prints its caption and buttons. A preview needs no Telegram token.
+Use Python 3.12. The preview downloads one openly licensed image and prints its caption as JSON. A preview needs no Telegram token.
 
 ```sh
 python3 -B poster.py preview --source kartaview --output /tmp/street-preview.jpg
