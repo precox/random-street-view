@@ -561,6 +561,7 @@ class IntegrationTests(unittest.TestCase):
             "thumb_1024_url": "https://scontent.example.fbcdn.net/example.jpg",
         }
         with (
+            patch("street_sources.can_render_panorama", return_value=False),
             patch("street_sources.fetch_json", return_value={"data": [item]}) as request,
             patch("street_sources.download_frame", return_value=PHOTO),
         ):
@@ -571,10 +572,59 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("fixture-token", request.call_args.args[0])
         params = parse_qs(urlsplit(request.call_args.args[0]).query)
         self.assertIn("creator.username", params["fields"][0].split(","))
+        self.assertEqual(params["is_pano"], ["false"])
         west, south, east, north = map(float, params["bbox"][0].split(","))
         self.assertLess((east - west) * (north - south), 0.01)
         self.assertIsNone(street_sources.read_mapillary({**item, "is_pano": True}, REGION))
         self.assertIsNone(street_sources.read_mapillary({**item, "creator": {"id": "5678"}}, REGION))
+
+    def test_mapillary_360_uses_the_original_and_labels_the_rendered_crop(self):
+        item = {
+            "id": "1234", "sequence": "sequence-id", "creator": {"username": "contributor"},
+            "captured_at": 1603584000000, "is_pano": True,
+            "geometry": {"type": "Point", "coordinates": [4.1, 45.1]},
+            "thumb_2048_url": "https://scontent.example.fbcdn.net/panorama.jpg",
+            "thumb_original_url": "https://scontent.example.fbcdn.net/original.jpg",
+        }
+        with (
+            patch("street_sources.can_render_panorama", return_value=True),
+            patch("street_sources.fetch_json", return_value={"data": [item]}) as request,
+            patch("street_sources.download_frame", return_value=PHOTO) as download,
+            patch("street_sources.render_panorama", return_value=b"perspective JPEG") as render,
+        ):
+            frame, image = street_sources.choose_mapillary(REGION, lambda _: False, Random(0), "fixture-token")
+        self.assertEqual(image, b"perspective JPEG")
+        query = parse_qs(urlsplit(request.call_args.args[0]).query)
+        self.assertEqual(query["is_pano"], ["true"])
+        self.assertIn("thumb_2048_url", query["fields"][0].split(","))
+        self.assertEqual(download.call_args.args[0].image_url, item["thumb_original_url"])
+        self.assertEqual(frame.image_url, item["thumb_2048_url"])
+        self.assertTrue(frame.panorama)
+        self.assertEqual(render.call_args.args[0], PHOTO)
+        self.assertIn("CC BY-SA 4.0</a> · Panorama crop", poster.post_fields(frame)["caption"])
+
+    def test_mapillary_falls_back_to_flat_after_an_unrenderable_panorama(self):
+        item = {
+            "id": "1234", "sequence": "sequence-id", "creator": {"username": "contributor"},
+            "captured_at": 1603584000000, "geometry": {"type": "Point", "coordinates": [4.1, 45.1]},
+            "thumb_1024_url": "https://scontent.example.fbcdn.net/example.jpg",
+        }
+        responses = [{"data": [{**item, "is_pano": True}]}, {"data": [{**item, "is_pano": False}]}]
+        with (
+            patch("street_sources.can_render_panorama", return_value=True),
+            patch("street_sources.fetch_json", side_effect=responses) as request,
+            patch("street_sources.download_frame", return_value=PHOTO),
+            patch("street_sources.render_panorama", side_effect=SourceError("invalid projection")),
+            self.assertLogs("street_sources", "WARNING"),
+        ):
+            frame, image = street_sources.choose_mapillary(REGION, lambda _: False, Random(0), "fixture-token")
+        self.assertEqual(image, PHOTO)
+        self.assertFalse(frame.panorama)
+        self.assertNotIn("Panorama crop", poster.post_fields(frame)["caption"])
+        self.assertEqual(
+            [parse_qs(urlsplit(call.args[0]).query)["is_pano"] for call in request.call_args_list],
+            [["true"], ["false"]],
+        )
 
     def test_amsterdam_attribution_links_to_the_original_panorama(self):
         item = {
