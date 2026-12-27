@@ -2,11 +2,13 @@ import json
 import logging
 import math
 import re
+import subprocess
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from html import unescape
 from http.client import HTTPException
 from pathlib import Path
+from shutil import which
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -68,6 +70,8 @@ NON_STREET_TITLE = re.compile(
     r"accident|selfie|logo|license plate|tombstone)\b", re.IGNORECASE,
 )
 IMAGE_LIMIT = 9_500_000
+PANORAMA_MAX_WIDTH = 8_192
+PANORAMA_YAWS = (-65, 0, 65)
 GOOGLE_MAPS_PANO = "https://www.google.com/maps/@?"
 GOOGLE_METADATA = "https://maps.googleapis.com/maps/api/streetview/metadata?"
 PHOTON_REVERSE = "https://photon.komoot.io/reverse"
@@ -120,6 +124,8 @@ class Frame:
     presentation_note: str = ""
     yandex_panorama: bool = False
     legacy_commons_id: str = ""
+    panorama: bool = False
+    panorama_hd_url: str = ""
 
     @property
     def coordinates(self):
@@ -612,8 +618,16 @@ def read_frame(item, region):
         if asset["type"] != "image/jpeg":
             return None
         orientation = properties.get("pers:interior_orientation") or {}
-        if float(orientation.get("field_of_view") or 0) >= 180 or item.get("assets_templates"):
+        field_of_view = float(orientation.get("field_of_view") or 0)
+        panorama = field_of_view == 360
+        if not panorama and (field_of_view >= 180 or item.get("assets_templates")):
             return None
+        panorama_hd_url = ""
+        if panorama:
+            hd = item["assets"].get("hd") or {}
+            if hd.get("type") == "image/jpeg":
+                panorama_hd_url = f"{region.origin}/api/pictures/{picture_id}/hd.jpg"
+            presentation_note = " · ".join(filter(None, (presentation_note, "Panorama crop")))
         longitude, latitude = point(item["geometry"])
         west, south, east, north = region.bbox
         if not (west <= longitude <= east and south <= latitude <= north):
@@ -638,7 +652,7 @@ def read_frame(item, region):
             longitude=longitude, latitude=latitude, viewer=f"{region.origin}/?{query}",
             image_url=f"{region.origin}/api/pictures/{picture_id}/sd.jpg",
             source_credit=source_credit, heading=camera_heading(properties.get("view:azimuth")),
-            presentation_note=presentation_note,
+            presentation_note=presentation_note, panorama=panorama, panorama_hd_url=panorama_hd_url,
         )
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
@@ -696,37 +710,93 @@ def download_frame(frame):
     return image
 
 
+def render_panorama(image, yaw):
+    try:
+        dimensions = subprocess.run(
+            ["ffprobe", "-v", "error", "-f", "mjpeg", "-protocol_whitelist", "pipe",
+             "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", "pipe:0"],
+            input=image, capture_output=True, check=True, timeout=5,
+        ).stdout
+        width, height = map(int, dimensions.strip().split(b"x"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SourceError("Cannot read the Panoramax JPEG dimensions") from None
+    if not (width == 2 * height and 1_024 <= width <= PANORAMA_MAX_WIDTH):
+        raise SourceError("Panoramax did not provide a supported 2:1 panorama")
+
+    projection = f"v360=equirect:flat:yaw={yaw}:pitch=4:h_fov=78:w=1024:h=640"
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-f", "mjpeg", "-protocol_whitelist", "pipe",
+             "-threads", "1", "-i", "pipe:0", "-filter_threads", "1", "-vf", projection, "-frames:v", "1",
+             "-map_metadata", "-1", "-threads", "1", "-q:v", "3", "-f", "mjpeg", "pipe:1"],
+            input=image, capture_output=True, check=True, timeout=12,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise SourceError("Could not render a Panoramax panorama") from None
+    if not (result.startswith(b"\xff\xd8") and result.endswith(b"\xff\xd9")):
+        raise SourceError("Panorama renderer did not produce a JPEG")
+    return result
+
+
+def download_panorama(frame, rng):
+    yaw = rng.choice(PANORAMA_YAWS)
+    if frame.panorama_hd_url:
+        try:
+            return render_panorama(download_frame(replace(frame, image_url=frame.panorama_hd_url)), yaw)
+        except SourceRateLimited:
+            raise
+        except SourceError as exc:
+            LOG.debug("Panorama %s: using the SD asset (%s)", frame.id, exc)
+    return render_panorama(download_frame(frame), yaw)
+
+
+def panoramax_candidates(region, rng, can_render):
+    deferred = []
+    seen = set()
+    origins = (region.origin, PANORAMAX_FEDERATION) if region.origin else (PANORAMAX_FEDERATION,)
+    for origin in origins:
+        try:
+            for frame in find_frames(region, origin, rng):
+                if frame.id in seen:
+                    continue
+                seen.add(frame.id)
+                if frame.panorama:
+                    if can_render:
+                        yield frame
+                elif can_render:
+                    deferred.append(frame)
+                else:
+                    yield frame
+        except SourceRateLimited:
+            raise
+        except SourceError as exc:
+            LOG.warning("%s: search unavailable (%s)", region.key, exc)
+    yield from deferred
+
+
 def choose_panoramax(regions, blocked, recent_regions, rng):
+    can_render = bool(which("ffmpeg") and which("ffprobe"))
     order = list(regions)
     rng.shuffle(order)
     order.sort(key=lambda region: region.key in recent_regions)
     for region in order:
-        downloads = 0
-        seen = set()
-        origins = (region.origin, PANORAMAX_FEDERATION) if region.origin else (PANORAMAX_FEDERATION,)
-        for origin in origins:
+        panorama_attempts = 0
+        flat_attempts = 0
+        for frame in panoramax_candidates(region, rng, can_render):
+            if (frame.panorama and panorama_attempts >= 2) or blocked(frame):
+                continue
             try:
-                for frame in find_frames(region, origin, rng):
-                    if frame.id in seen or blocked(frame):
-                        continue
-                    seen.add(frame.id)
-                    downloads += 1
-                    try:
-                        image = download_frame(frame)
-                    except SourceRateLimited:
-                        raise
-                    except SourceError as exc:
-                        LOG.warning("%s: frame %s skipped (%s)", region.key, frame.id, exc)
-                        if downloads >= 3:
-                            break
-                        continue
-                    return frame, image
+                if frame.panorama:
+                    panorama_attempts += 1
+                    return frame, download_panorama(frame, rng)
+                flat_attempts += 1
+                return frame, download_frame(frame)
             except SourceRateLimited:
                 raise
             except SourceError as exc:
-                LOG.warning("%s: search unavailable (%s)", region.key, exc)
-            if downloads >= 3:
-                break
+                LOG.warning("%s: frame %s skipped (%s)", region.key, frame.id, exc)
+                if flat_attempts >= 3:
+                    break
     raise SourceError("No unused, openly licensed street frame found")
 
 

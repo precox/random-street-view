@@ -249,7 +249,7 @@ class SchedulerTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
-    def test_only_licensed_flat_frames_with_neighbor_are_eligible(self):
+    def test_panoramax_requires_an_open_license_and_a_nearby_frame(self):
         item = {
             "id": FRAME.id,
             "collection": FRAME.sequence,
@@ -267,6 +267,12 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(street_sources.read_frame(item, REGION).heading, 350)
         self.assertIsNone(street_sources.read_frame({**item, "links": []}, REGION))
         self.assertIsNone(street_sources.read_frame({**item, "assets_templates": {"tiles": {}}}, REGION))
+        item["properties"]["pers:interior_orientation"] = {"field_of_view": 360}
+        item["assets"]["hd"] = {"type": "image/jpeg"}
+        panorama = street_sources.read_frame(item, REGION)
+        self.assertTrue(panorama.panorama)
+        self.assertEqual(panorama.panorama_hd_url, f"{REGION.origin}/api/pictures/{FRAME.id}/hd.jpg")
+        self.assertIn("Panorama crop", poster.post_fields(panorama)["caption"])
         item["properties"]["license"] = "proprietary"
         self.assertIsNone(street_sources.read_frame(item, REGION))
 
@@ -288,8 +294,11 @@ class IntegrationTests(unittest.TestCase):
             },
         }
         with (
-            patch("street_sources.fetch_json", side_effect=[SourceError("local offline"), {"features": [item]}])
-            as request,
+            patch("street_sources.which", return_value="/usr/bin/ffmpeg"),
+            patch(
+                "street_sources.fetch_json",
+                side_effect=[SourceError("local offline"), {"features": [item]}, {"features": []}],
+            ) as request,
             patch("street_sources.download_frame", return_value=PHOTO) as download,
             self.assertLogs("street_sources", "WARNING"),
         ):
@@ -302,6 +311,34 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(image, PHOTO)
         self.assertIn("Panoramax IGN</a>", poster.post_fields(frame)["caption"])
         self.assertIn("Open Licence 2.0</a> · Updated 2026-04-05", poster.post_fields(frame)["caption"])
+
+    def test_panoramax_prefers_a_federated_panorama_and_tries_the_sd_asset(self):
+        panorama = replace(FRAME, id="panorama", panorama=True, panorama_hd_url=f"{REGION.origin}/hd.jpg")
+        with (
+            patch("street_sources.which", return_value="/usr/bin/ffmpeg"),
+            patch("street_sources.find_frames", side_effect=[[FRAME], [panorama]]),
+            patch("street_sources.download_frame", side_effect=[SourceError("HD unavailable"), PHOTO]) as download,
+            patch("street_sources.render_panorama", return_value=b"cropped JPEG") as render,
+        ):
+            result = street_sources.choose_panoramax([REGION], lambda _: False, set(), Random(0))
+        self.assertEqual(result, (panorama, b"cropped JPEG"))
+        self.assertEqual(download.call_args_list[0].args[0].image_url, panorama.panorama_hd_url)
+        download.assert_called_with(panorama)
+        self.assertEqual(render.call_args.args[0], PHOTO)
+        self.assertIn(render.call_args.args[1], street_sources.PANORAMA_YAWS)
+
+    def test_panoramax_uses_a_flat_frame_when_rendering_fails(self):
+        panorama = replace(FRAME, id="panorama", panorama=True)
+        with (
+            patch("street_sources.which", return_value="/usr/bin/ffmpeg"),
+            patch("street_sources.find_frames", side_effect=[[FRAME], [panorama]]),
+            patch("street_sources.download_frame", return_value=PHOTO) as download,
+            patch("street_sources.render_panorama", side_effect=SourceError("invalid projection")),
+            self.assertLogs("street_sources", "WARNING"),
+        ):
+            result = street_sources.choose_panoramax([REGION], lambda _: False, set(), Random(0))
+        self.assertEqual(result, (FRAME, PHOTO))
+        self.assertEqual([call.args[0] for call in download.call_args_list], [panorama, FRAME])
 
     def test_library_archive_is_a_global_fallback_with_no_implied_capture_point(self):
         with (
