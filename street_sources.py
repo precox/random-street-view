@@ -264,7 +264,8 @@ def first_usable_frame(items, read, blocked, rng, *, prepare=None):
         try:
             if prepare:
                 frame = prepare(frame)
-            return frame, download_frame(frame)
+            image = download_panorama(frame, rng) if frame.panorama else download_frame(frame)
+            return frame, image
         except SourceRateLimited:
             raise
         except SourceError as exc:
@@ -288,21 +289,26 @@ def choose_loc_archive(blocked, rng):
     return first_usable_frame(frames, lambda frame: frame, blocked, rng)
 
 
-def read_mapillary(item, region):
+def read_mapillary(item, region, *, panorama=False):
     try:
         photo_id = item["id"]
         sequence = item["sequence"]
         author = plain_metadata(item["creator"]["username"])
         if not (isinstance(photo_id, str) and photo_id.isascii() and photo_id.isdecimal()
                 and isinstance(sequence, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sequence)
-                and 0 < len(author) <= 160 and item["is_pano"] is False):
+                and 0 < len(author) <= 160 and item["is_pano"] is panorama):
             return None
         longitude, latitude = point(item["geometry"])
         if not inside_region(region, longitude, latitude):
             return None
-        image_url = item["thumb_1024_url"]
-        host = https_host(image_url)
-        if not (host.endswith(".fbcdn.net") or host == "images.mapillary.com"):
+        fields = ("thumb_original_url", "thumb_2048_url", "thumb_1024_url") if panorama else ("thumb_1024_url",)
+        urls = []
+        for field in fields:
+            url = item.get(field)
+            host = https_host(url)
+            if (host.endswith(".fbcdn.net") or host == "images.mapillary.com") and url not in urls:
+                urls.append(url)
+        if not urls:
             return None
         captured_at = item["captured_at"]
         if type(captured_at) is not int or captured_at <= 0:
@@ -310,11 +316,13 @@ def read_mapillary(item, region):
         capture_date = datetime.fromtimestamp(captured_at / 1000, tz=timezone.utc).date().isoformat()
     except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
         return None
+    image_url, panorama_hd_url = (urls[1], urls[0]) if len(urls) > 1 else (urls[0], "")
     return Frame(
         id=f"mapillary:{photo_id}", sequence=f"mapillary:{sequence}", region_key=region.key, title=region.title,
         author=author, license_id="CC-BY-SA-4.0", date=capture_date, longitude=longitude, latitude=latitude,
         viewer=f"https://www.mapillary.com/app/?pKey={photo_id}&focus=photo",
         image_url=image_url, source_credit="Mapillary", heading=camera_heading(item.get("compass_angle")),
+        presentation_note="Panorama crop" if panorama else "", panorama=panorama, panorama_hd_url=panorama_hd_url,
     )
 
 
@@ -325,12 +333,25 @@ def choose_mapillary(region, blocked, rng, token):
     longitude = rng.uniform(west + half_width, east - half_width)
     latitude = rng.uniform(south + half_height, north - half_height)
     bbox = (longitude - half_width, latitude - half_height, longitude + half_width, latitude + half_height)
-    query = urlencode({
-        "bbox": ",".join(f"{coordinate:.6f}" for coordinate in bbox), "limit": 35,
-        "fields": "id,sequence,creator.username,is_pano,geometry,thumb_1024_url,captured_at,compass_angle",
-    })
-    payload = fetch_json(f"{MAPILLARY_API}/images?{query}", authorization=f"OAuth {token}")
-    return first_usable_frame(payload.get("data"), lambda item: read_mapillary(item, region), blocked, rng)
+    fields = "id,sequence,creator.username,is_pano,geometry,thumb_1024_url,captured_at,compass_angle"
+    formats = (True, False) if can_render_panorama() else (False,)
+    for panorama in formats:
+        query = urlencode({
+            "bbox": ",".join(f"{coordinate:.6f}" for coordinate in bbox), "limit": 35,
+            "fields": fields + ",thumb_2048_url,thumb_original_url" if panorama else fields,
+            "is_pano": "true" if panorama else "false",
+        })
+        try:
+            payload = fetch_json(f"{MAPILLARY_API}/images?{query}", authorization=f"OAuth {token}")
+            return first_usable_frame(
+                payload.get("data"), lambda item: read_mapillary(item, region, panorama=panorama), blocked, rng,
+            )
+        except SourceRateLimited:
+            raise
+        except SourceError as exc:
+            if not panorama:
+                raise
+            LOG.debug("Mapillary 360 in %s: %s", region.key, exc)
 
 
 def commons_license(value):
@@ -710,6 +731,10 @@ def download_frame(frame):
     return image
 
 
+def can_render_panorama():
+    return bool(which("ffmpeg") and which("ffprobe"))
+
+
 def render_panorama(image, yaw):
     try:
         dimensions = subprocess.run(
@@ -719,9 +744,9 @@ def render_panorama(image, yaw):
         ).stdout
         width, height = map(int, dimensions.strip().split(b"x"))
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise SourceError("Cannot read the Panoramax JPEG dimensions") from None
+        raise SourceError("Cannot read the panorama JPEG dimensions") from None
     if not (width == 2 * height and 1_024 <= width <= PANORAMA_MAX_WIDTH):
-        raise SourceError("Panoramax did not provide a supported 2:1 panorama")
+        raise SourceError("The image is outside the supported 2:1 panorama dimensions")
 
     projection = f"v360=equirect:flat:yaw={yaw}:pitch=4:h_fov=78:w=1024:h=640"
     try:
@@ -732,7 +757,7 @@ def render_panorama(image, yaw):
             input=image, capture_output=True, check=True, timeout=12,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        raise SourceError("Could not render a Panoramax panorama") from None
+        raise SourceError("Could not render the panorama") from None
     if not (result.startswith(b"\xff\xd8") and result.endswith(b"\xff\xd9")):
         raise SourceError("Panorama renderer did not produce a JPEG")
     return result
@@ -746,7 +771,7 @@ def download_panorama(frame, rng):
         except SourceRateLimited:
             raise
         except SourceError as exc:
-            LOG.debug("Panorama %s: using the SD asset (%s)", frame.id, exc)
+            LOG.debug("Panorama %s: trying the smaller asset (%s)", frame.id, exc)
     return render_panorama(download_frame(frame), yaw)
 
 
@@ -775,7 +800,7 @@ def panoramax_candidates(region, rng, can_render):
 
 
 def choose_panoramax(regions, blocked, recent_regions, rng):
-    can_render = bool(which("ffmpeg") and which("ffprobe"))
+    can_render = can_render_panorama()
     order = list(regions)
     rng.shuffle(order)
     order.sort(key=lambda region: region.key in recent_regions)
