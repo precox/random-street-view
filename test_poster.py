@@ -249,6 +249,10 @@ class SchedulerTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        # Source fixtures use placeholder JPEG bytes and exercise selection independently of FFmpeg.
+        self.enterContext(patch("street_sources.quality_sample", return_value=None))
+
     def test_panoramax_requires_an_open_license_and_a_nearby_frame(self):
         item = {
             "id": FRAME.id,
@@ -715,7 +719,113 @@ class IntegrationTests(unittest.TestCase):
                          [panorama.panorama_hd_url, frame.viewer, frame.image_url])
 
 
+class FrameQualityTests(unittest.TestCase):
+    def test_quality_checks_reject_blur_and_penalize_dark_foregrounds(self):
+        width, height = street_sources.QUALITY_WIDTH, street_sources.QUALITY_HEIGHT
+        scene = bytes(90 if (x + y) // 5 % 2 else 180 for y in range(height) for x in range(width))
+        blurred = bytes(55 + (x + y) // 2 for y in range(height) for x in range(width))
+        blocked = scene[:76 * width] + bytes([35]) * ((height - 76) * width)
+        night = bytes(32 if (x + y) // 5 % 2 else 80 for y in range(height) for x in range(width))
+        for pixels in (scene, night):
+            self.assertFalse(street_sources.assess_frame_quality(pixels).issue)
+        self.assertIn("sharp detail", street_sources.assess_frame_quality(blurred).issue)
+        dark = street_sources.assess_frame_quality(blocked)
+        self.assertFalse(dark.issue)
+        self.assertTrue(dark.dark_foreground)
+        self.assertLess(dark.score, street_sources.assess_frame_quality(scene).score)
+
+    def test_flat_selection_tries_the_next_photo_after_a_quality_rejection(self):
+        second = replace(FRAME, id="another-frame")
+        blank = bytes(street_sources.QUALITY_WIDTH * street_sources.QUALITY_HEIGHT)
+        with (
+            patch("street_sources.download_frame", side_effect=[b"blank", PHOTO]),
+            patch("street_sources.quality_sample", side_effect=[blank, None]),
+            self.assertLogs("street_sources", "WARNING"),
+        ):
+            picked = street_sources.first_usable_frame([FRAME, second], lambda frame: frame, lambda _: False, Random(0))
+        self.assertEqual(picked, (second, PHOTO))
+
+    def test_flat_selection_prefers_a_clear_foreground_and_keeps_a_usable_backup(self):
+        second = replace(FRAME, id="another-frame")
+        first_quality = street_sources.FrameQuality(0.65, dark_foreground=True)
+        cases = (
+            (street_sources.FrameQuality(0.8), (second, PHOTO)),
+            (street_sources.FrameQuality(0.6, dark_foreground=True), (FRAME, b"dark foreground")),
+            (street_sources.FrameQuality(0.7, dark_foreground=True), (second, PHOTO)),
+            (None, (FRAME, b"dark foreground")),
+        )
+        for quality, expected in cases:
+            with (
+                self.subTest(quality=quality),
+                patch("street_sources.download_frame", side_effect=[b"dark foreground", PHOTO]),
+                patch("street_sources.photo_quality", side_effect=[first_quality, quality]),
+            ):
+                picked = street_sources.first_usable_frame([FRAME, second], lambda frame: frame,
+                                                           lambda _: False, Random(0))
+                self.assertEqual(picked, expected)
+
+    def test_flat_selection_uses_its_backup_without_retrying_a_rate_limited_source(self):
+        second = replace(FRAME, id="another-frame")
+        quality = street_sources.FrameQuality(0.65, dark_foreground=True)
+        with (
+            patch("street_sources.download_frame", side_effect=[PHOTO, SourceRateLimited("rate limit")]) as download,
+            patch("street_sources.photo_quality", return_value=quality),
+        ):
+            self.assertEqual(street_sources.first_usable_frame([FRAME, second], lambda frame: frame,
+                                                               lambda _: False, Random(0)), (FRAME, PHOTO))
+        self.assertEqual(download.call_count, 2)
+
+    def test_panorama_uses_a_random_near_best_angle_and_discards_poor_angles(self):
+        qualities = {
+            b"0": street_sources.FrameQuality(0.35),
+            b"65": street_sources.FrameQuality(0.89),
+            b"-65": street_sources.FrameQuality(0.95),
+        }
+        with (
+            patch("street_sources.render_panorama", side_effect=lambda image, yaw: str(yaw).encode()) as render,
+            patch("street_sources.quality_sample", side_effect=lambda crop: crop),
+            patch("street_sources.assess_frame_quality", side_effect=qualities.__getitem__),
+        ):
+            self.assertEqual(street_sources.choose_panorama_view(PHOTO, Random(0)), b"65")
+        self.assertEqual({call.args[1] for call in render.call_args_list}, set(street_sources.PANORAMA_YAWS))
+
+    def test_panorama_preserves_checked_angles_when_another_angle_fails(self):
+        cases = (
+            ([b"checked", b"unchecked", b"blurred"], [street_sources.FrameQuality(0.8), None,
+                                                       street_sources.FrameQuality(issue="Blur")]),
+            ([b"unchecked", b"checked", b"blurred"], [None, street_sources.FrameQuality(0.8),
+                                                     street_sources.FrameQuality(issue="Blur")]),
+            ([b"checked", SourceError("rendering failed"), b"blurred"],
+             [street_sources.FrameQuality(0.8), street_sources.FrameQuality(issue="Blur")]),
+            ([b"checked", b"decode error", b"blurred"],
+             [street_sources.FrameQuality(0.8), SourceError("decoder failed"), street_sources.FrameQuality(issue="Blur")]),
+        )
+        for renders, qualities in cases:
+            with (
+                self.subTest(renders=renders),
+                patch("street_sources.render_panorama", side_effect=renders) as render,
+                patch("street_sources.photo_quality", side_effect=qualities),
+            ):
+                self.assertEqual(street_sources.choose_panorama_view(PHOTO, Random(0)), b"checked")
+                self.assertEqual(render.call_count, 3)
+
+    def test_a_blurry_panorama_does_not_download_the_same_frame_again(self):
+        frame = replace(FRAME, panorama=True, panorama_hd_url="https://example.com/large-panorama.jpg")
+        with (
+            patch("street_sources.download_frame", return_value=PHOTO) as download,
+            patch("street_sources.render_panorama", return_value=b"crop"),
+            patch("street_sources.quality_sample", return_value=b"sample"),
+            patch("street_sources.assess_frame_quality", return_value=street_sources.FrameQuality(issue="Blur")),
+            self.assertRaisesRegex(street_sources.FrameQualityError, "No panorama angle passed"),
+        ):
+            street_sources.download_panorama(frame, Random(0))
+        download.assert_called_once_with(replace(frame, image_url=frame.panorama_hd_url))
+
+
 class KartaViewTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("street_sources.quality_sample", return_value=None))
+
     def test_coverage_sectors_span_distinct_areas(self):
         lines = [
             [[-74, 40], [-74, 40]], [[-74, 40], [-74, 40]],
