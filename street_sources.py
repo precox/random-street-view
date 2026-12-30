@@ -30,6 +30,8 @@ LICENSES[LOC_RIGHTS] = ("No known restrictions", "https://www.loc.gov/rr/print/r
 COMMONS = "https://commons.wikimedia.org"
 MAPILLARY_API = "https://graph.mapillary.com"
 AMSTERDAM_API = "https://api.data.amsterdam.nl/panorama"
+AMSTERDAM_PANORAMA_HOSTS = {f"t{number}.data.amsterdam.nl" for number in range(1, 5)}
+COMMONS_IMAGE_HOSTS = {"upload.wikimedia.org", "thumb.wikimedia.org"}
 PANORAMAX_FEDERATION = "https://api.panoramax.xyz"
 PANORAMAX_IGN = "https://panoramax.ign.fr"
 GEOGRAPH_API = "https://api.geograph.org.uk"
@@ -251,16 +253,21 @@ def plain_metadata(value):
     return " ".join(unescape(re.sub(r"<[^>]*>", " ", value)).split())
 
 
-def first_usable_frame(items, read, blocked, rng, *, prepare=None):
+def first_usable_frame(items, read, blocked, rng, *, prepare=None, prefer_panorama=False):
     if not isinstance(items, list):
         raise SourceError("Photo search did not return a list")
     rng.shuffle(items)
-    downloads = 0
-    for item in items:
-        frame = read(item)
-        if frame is None or blocked(frame):
+    frames = (frame for item in items if (frame := read(item)) is not None)
+    if prefer_panorama:
+        can_render = can_render_panorama()
+        frames = sorted((frame for frame in frames if can_render or not frame.panorama),
+                        key=lambda frame: not frame.panorama)
+    downloads = {False: 0, True: 0}
+    for frame in frames:
+        group = prefer_panorama and frame.panorama
+        if downloads[group] >= 2 or blocked(frame):
             continue
-        downloads += 1
+        downloads[group] += 1
         try:
             if prepare:
                 frame = prepare(frame)
@@ -270,7 +277,7 @@ def first_usable_frame(items, read, blocked, rng, *, prepare=None):
             raise
         except SourceError as exc:
             LOG.warning("Frame %s skipped (%s)", frame.id, exc)
-            if downloads >= 2:
+            if not prefer_panorama and downloads[group] >= 2:
                 break
     raise SourceError("No unused, eligible photo in this area")
 
@@ -364,6 +371,17 @@ def commons_license(value):
     )
 
 
+def full_commons_panorama(info, metadata):
+    width, height = info["width"], info["height"]
+    return (
+        metadata["ProjectionType"] == "equirectangular"
+        and width == 2 * height and width >= 1024
+        and metadata.get("CroppedAreaLeftPixels", "0") == metadata.get("CroppedAreaTopPixels", "0") == "0"
+        and metadata.get("CroppedAreaImageWidthPixels") == metadata.get("FullPanoWidthPixels") == str(width)
+        and metadata.get("CroppedAreaImageHeightPixels") == metadata.get("FullPanoHeightPixels") == str(height)
+    )
+
+
 def read_commons(page, region):
     try:
         title = page["title"].removeprefix("File:").rsplit(".", 1)[0].replace("_", " ")
@@ -395,8 +413,20 @@ def read_commons(page, region):
         if not inside_region(region, longitude, latitude):
             return None
         asset = info.get("thumburl") or info["url"]
-        if https_host(asset) not in {"upload.wikimedia.org", "thumb.wikimedia.org"}:
+        if https_host(asset) not in COMMONS_IMAGE_HOSTS:
             return None
+        geometry = {entry["name"]: entry["value"] for entry in info.get("metadata", [])}
+        panorama = "ProjectionType" in geometry
+        panorama_hd_url = ""
+        if panorama:
+            if not full_commons_panorama(info, geometry):
+                return None
+            original = info["url"]
+            if (info["width"] <= PANORAMA_MAX_WIDTH and 0 < info["size"] <= IMAGE_LIMIT
+                    and https_host(original) in COMMONS_IMAGE_HOSTS):
+                panorama_hd_url = original
+            elif asset == original:
+                return None
         page_id = page["pageid"]
         if type(page_id) is not int or page_id <= 0:
             return None
@@ -419,8 +449,29 @@ def read_commons(page, region):
         license_id=license_id, date=capture_date, longitude=longitude, latitude=latitude,
         viewer=viewer, image_url=asset, source_credit=source, work_title=title,
         attribution_text=attribution if attribution != author else "",
-        legacy_commons_id=legacy_commons_id,
+        legacy_commons_id=legacy_commons_id, panorama=panorama, panorama_hd_url=panorama_hd_url,
+        presentation_note="Panorama crop" if panorama else "",
     )
+
+
+def prepare_commons(frame):
+    if not frame.panorama or frame.panorama_hd_url:
+        return frame
+    params = urlencode({
+        "action": "query", "format": "json", "formatversion": 2, "maxlag": 5,
+        "pageids": (frame.legacy_commons_id or frame.id).removeprefix("commons:"),
+        "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 3840,
+    })
+    try:
+        payload = fetch_json(f"{COMMONS}/w/api.php?{params}")
+        preview = payload["query"]["pages"][0]["imageinfo"][0]["thumburl"]
+        if https_host(preview) in COMMONS_IMAGE_HOSTS and preview != frame.image_url:
+            return replace(frame, panorama_hd_url=preview)
+    except SourceRateLimited:
+        raise
+    except (SourceError, IndexError, KeyError, TypeError, ValueError):
+        LOG.debug("Commons preview unavailable for %s", frame.id)
+    return frame
 
 
 def choose_commons(region, blocked, rng):
@@ -429,13 +480,14 @@ def choose_commons(region, blocked, rng):
         "action": "query", "format": "json", "formatversion": 2, "maxlag": 5,
         "generator": "geosearch", "ggsbbox": f"{north}|{west}|{south}|{east}",
         "ggsnamespace": 6, "ggslimit": 50, "ggsprimary": "primary",
-        "prop": "coordinates|imageinfo|categories", "cllimit": 25, "iiurlwidth": 1200,
-        "iiprop": "url|mime|extmetadata", "iiextmetadatalanguage": "en",
+        "prop": "coordinates|imageinfo|categories", "colimit": 50, "cllimit": 500, "iiurlwidth": 1200,
+        "iiprop": "url|mime|size|metadata|extmetadata", "iiextmetadatalanguage": "en",
         "iiextmetadatafilter": "Artist|Attribution|LicenseUrl|DateTimeOriginal|Restrictions",
     })
     query = fetch_json(f"{COMMONS}/w/api.php?{params}").get("query")
     pages = query.get("pages", []) if isinstance(query, dict) else []
-    return first_usable_frame(pages, lambda page: read_commons(page, region), blocked, rng)
+    return first_usable_frame(pages, lambda page: read_commons(page, region), blocked, rng,
+                              prepare=prepare_commons, prefer_panorama=True)
 
 
 def commons_geograph_ids(frame_ids):
@@ -524,7 +576,7 @@ def choose_geograph(region, blocked, rng, key):
     )
 
 
-def read_amsterdam(item, region):
+def read_amsterdam(item, region, *, panorama=False):
     try:
         pano_id = item["pano_id"]
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", pano_id) or item["surface_type"] != "L":
@@ -533,17 +585,22 @@ def read_amsterdam(item, region):
         if not inside_region(region, longitude, latitude):
             return None
         capture_date = datetime.fromisoformat(item["timestamp"]).date().isoformat()
-        panorama_url = item["_links"]["equirectangular_small"]["href"]
-        if https_host(panorama_url) not in {f"t{number}.data.amsterdam.nl" for number in range(1, 5)}:
+        links = item["_links"]
+        panorama_url = links["equirectangular_small"]["href"]
+        if https_host(panorama_url) not in AMSTERDAM_PANORAMA_HOSTS:
             return None
+        medium = links.get("equirectangular_medium")
+        medium_url = medium.get("href") if panorama and isinstance(medium, dict) else ""
+        panorama_hd_url = medium_url if https_host(medium_url) in AMSTERDAM_PANORAMA_HOSTS else ""
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
     frame_id = f"amsterdam:{pano_id}"
     return Frame(
         id=frame_id, sequence=frame_id, region_key=region.key, title=region.title, author="City of Amsterdam",
         license_id="CC-BY-4.0", date=capture_date, longitude=longitude, latitude=latitude,
-        viewer=panorama_url, image_url=f"{AMSTERDAM_API}/thumbnail/{pano_id}/",
+        viewer=panorama_url, image_url=panorama_url if panorama else f"{AMSTERDAM_API}/thumbnail/{pano_id}/",
         source_credit="Amsterdam Open Panorama", presentation_note="Panorama crop",
+        panorama=panorama, panorama_hd_url=panorama_hd_url,
     )
 
 
@@ -555,6 +612,13 @@ def choose_amsterdam(region, blocked, rng):
     payload = fetch_json(f"{AMSTERDAM_API}/panoramas/?{params}", accept="application/hal+json")
     embedded = payload.get("_embedded")
     items = embedded.get("panoramas", []) if isinstance(embedded, dict) else []
+    if can_render_panorama():
+        try:
+            return first_usable_frame(items, lambda item: read_amsterdam(item, region, panorama=True), blocked, rng)
+        except SourceRateLimited:
+            raise
+        except SourceError as exc:
+            LOG.debug("Amsterdam panorama unavailable (%s)", exc)
     return first_usable_frame(items, lambda item: read_amsterdam(item, region), blocked, rng)
 
 
@@ -723,8 +787,8 @@ def find_frames(region, origin, rng):
 def download_frame(frame):
     image, content_type = fetch(frame.image_url, limit=IMAGE_LIMIT)
     accepted_types = {"image/jpeg"}
-    if frame.region_key == LOC_ARCHIVE:
-        # LC Labs serves its JPEG package files as generic binary downloads.
+    if frame.region_key == LOC_ARCHIVE or (frame.panorama and https_host(frame.image_url) in AMSTERDAM_PANORAMA_HOSTS):
+        # LC Labs and the Amsterdam tile hosts can serve JPEGs as generic binaries.
         accepted_types.update(("binary/octet-stream", "application/octet-stream"))
     if content_type not in accepted_types or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
         raise SourceError("Asset is not a complete JPEG")

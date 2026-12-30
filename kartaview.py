@@ -5,8 +5,8 @@ from datetime import datetime
 from urllib.parse import urlencode, urlsplit
 
 from street_sources import (
-    Frame, SourceError, SourceRateLimited, camera_heading, distance_meters, download_frame, fetch_json,
-    first_usable_frame, inside_region,
+    Frame, SourceError, SourceRateLimited, camera_heading, can_render_panorama, distance_meters,
+    fetch_json, first_usable_frame, inside_region,
 )
 
 
@@ -59,10 +59,10 @@ def coverage_sectors(lines):
     return sectors
 
 
-def nearby_photos(longitude, latitude):
+def nearby_photos(longitude, latitude, projection):
     query = urlencode({
         "lat": f"{latitude:.7f}", "lng": f"{longitude:.7f}", "zoomLevel": 15,
-        "join": "sequence,user", "itemsPerPage": 15,
+        "join": "sequence,user", "itemsPerPage": 15, "projection": projection,
     })
     payload = fetch_json(f"{API}/photo/?{query}")
     status = payload.get("status")
@@ -79,10 +79,13 @@ def nearby_photos(longitude, latitude):
 
 def read_frame(item, point, sector):
     try:
+        projection = item["projection"]
+        panorama = projection == "SPHERE"
         if (
             item["status"] != "active"
             or item["visibility"] != "public"
-            or item["projection"] != "PLANE"
+            or projection not in {"PLANE", "SPHERE"}
+            or (panorama and float(item["fieldOfView"]) != 360)
             or item["autoImgProcessingStatus"] != "FINISHED"
             or item["autoImgProcessingResult"] != "BLURRED"
             or int(item["sequence"]["countActivePhotos"]) < 2
@@ -107,6 +110,12 @@ def read_frame(item, point, sector):
         parsed = urlsplit(image_url)
         if parsed.scheme != "https" or parsed.netloc != "cdn.kartaview.org" or not parsed.path.startswith("/pr:"):
             return None
+        if panorama:
+            # Keep the processed asset and resize it without cropping the sphere.
+            preset, separator, asset = parsed.path[1:].partition("/")
+            if not separator or not asset:
+                return None
+            image_url = parsed._replace(path=f"/{preset}/rs:fit:4096:2048/{asset}").geturl()
         date = datetime.fromisoformat(item["shotDate"]).date().isoformat()
         return Frame(
             id=f"kartaview:{photo_id}", sequence=f"kartaview:{sequence}",
@@ -116,9 +125,31 @@ def read_frame(item, point, sector):
             viewer=f"https://kartaview.org/details/{sequence}/{index}",
             image_url=image_url, source_credit=SOURCE_CREDIT,
             heading=camera_heading(item.get("heading")),
+            panorama=panorama, presentation_note="Panorama crop" if panorama else "",
         )
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def choose_nearby(point, sector, blocked, rng, *, region=None):
+    def read(item):
+        frame = read_frame(item, point, sector)
+        if frame and frame.panorama == (projection == "SPHERE") and (
+            region is None or inside_region(region, frame.longitude, frame.latitude)
+        ):
+            return frame
+        return None
+
+    projections = ("SPHERE", "PLANE") if can_render_panorama() else ("PLANE",)
+    for projection in projections:
+        try:
+            return first_usable_frame(nearby_photos(*point, projection), read, blocked, rng)
+        except SourceRateLimited:
+            raise
+        except SourceError as exc:
+            if projection == "PLANE":
+                raise
+            LOG.debug("KartaView panorama near %s: %s", sector, exc)
 
 
 def choose_kartaview(blocked, recent_regions, rng):
@@ -144,24 +175,11 @@ def choose_kartaview(blocked, recent_regions, rng):
             if point is None:
                 continue
             try:
-                items = nearby_photos(*point)
+                return choose_nearby(point, sector, blocked, rng)
             except SourceRateLimited:
                 raise
             except SourceError as exc:
-                LOG.warning("KartaView search unavailable (%s)", exc)
-                break
-            rng.shuffle(items)
-            for item in items:
-                frame = read_frame(item, point, sector)
-                if frame is None or blocked(frame):
-                    continue
-                try:
-                    return frame, download_frame(frame)
-                except SourceRateLimited:
-                    raise
-                except SourceError as exc:
-                    LOG.warning("%s: frame %s skipped (%s)", sector, frame.id, exc)
-                    break
+                LOG.debug("KartaView sector %s skipped a point (%s)", sector, exc)
     raise SourceError("No unused, openly licensed KartaView frame found")
 
 
@@ -171,10 +189,4 @@ def choose_kartaview_in_area(region, blocked, rng):
     x, y = tile_at(*point, SECTOR_ZOOM)
     sector = f"kartaview:{x}:{y}"
 
-    def in_area(item):
-        frame = read_frame(item, point, sector)
-        if frame and inside_region(region, frame.longitude, frame.latitude):
-            return frame
-        return None
-
-    return first_usable_frame(nearby_photos(*point), in_area, blocked, rng)
+    return choose_nearby(point, sector, blocked, rng, region=region)
