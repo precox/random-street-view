@@ -74,6 +74,9 @@ NON_STREET_TITLE = re.compile(
 IMAGE_LIMIT = 9_500_000
 PANORAMA_MAX_WIDTH = 8_192
 PANORAMA_YAWS = (-65, 0, 65)
+QUALITY_WIDTH = 160
+QUALITY_HEIGHT = 100
+PANORAMA_SCORE_MARGIN = 0.08
 GOOGLE_MAPS_PANO = "https://www.google.com/maps/@?"
 GOOGLE_METADATA = "https://maps.googleapis.com/maps/api/streetview/metadata?"
 PHOTON_REVERSE = "https://photon.komoot.io/reverse"
@@ -85,6 +88,10 @@ class SourceError(Exception):
 
 
 class SourceRateLimited(SourceError):
+    pass
+
+
+class FrameQualityError(SourceError):
     pass
 
 
@@ -149,6 +156,12 @@ class Frame:
 class Place:
     title: str
     context: str = ""
+
+
+@dataclass(frozen=True)
+class FrameQuality:
+    score: float = 0.0
+    issue: str = ""
 
 
 def fetch(url, *, limit, authorization=None, accept=None, allow_redirects=True):
@@ -271,7 +284,7 @@ def first_usable_frame(items, read, blocked, rng, *, prepare=None, prefer_panora
         try:
             if prepare:
                 frame = prepare(frame)
-            image = download_panorama(frame, rng) if frame.panorama else download_frame(frame)
+            image = download_panorama(frame, rng) if frame.panorama else download_flat_photo(frame)
             return frame, image
         except SourceRateLimited:
             raise
@@ -799,6 +812,77 @@ def can_render_panorama():
     return bool(which("ffmpeg") and which("ffprobe"))
 
 
+def quality_sample(image):
+    ffmpeg = which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        pixels = subprocess.run(
+            [ffmpeg, "-v", "error", "-xerror", "-nostdin", "-f", "mjpeg", "-protocol_whitelist", "pipe",
+             "-max_pixels", "35000000", "-threads", "1", "-i", "pipe:0", "-filter_threads", "1",
+             "-vf", f"scale={QUALITY_WIDTH}:{QUALITY_HEIGHT}:flags=area,format=gray", "-frames:v", "1",
+             "-threads", "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"],
+            input=image, capture_output=True, check=True, timeout=5,
+        ).stdout
+    except subprocess.CalledProcessError:
+        raise SourceError("Could not decode the JPEG for quality checks") from None
+    except (OSError, subprocess.TimeoutExpired):
+        LOG.debug("Local frame quality check unavailable")
+        return None
+    if len(pixels) != QUALITY_WIDTH * QUALITY_HEIGHT:
+        raise SourceError("JPEG decoder did not produce the expected quality sample")
+    return pixels
+
+
+def assess_frame_quality(pixels):
+    width = QUALITY_WIDTH
+    # Measure the scene around the middle, excluding most of the sky and foreground.
+    scene = [y * width + x for y in range(18, 78) for x in range(18, width - 18)]
+    luma = sorted(pixels[i] for i in scene)
+    tenth = len(luma) // 10
+    low, high = luma[tenth], luma[-tenth - 1]
+    if high - low < 26 or high < 20 or low > 235:
+        return FrameQuality(issue="Too little visible contrast in the scene")
+
+    # Blur weakens short edges compared with the same transitions over a wider span.
+    fine, wide, edges, gradient = 0, 0, 0, 0
+    for i in scene:
+        span = abs(pixels[i + 3] - pixels[i - 2]) + abs(pixels[i + 3 * width] - pixels[i - 2 * width])
+        gradient += abs(pixels[i + 1] - pixels[i]) + abs(pixels[i + width] - pixels[i])
+        if span >= 25:
+            wide += span
+            edges += 1
+            fine += (abs(pixels[i - 1] + pixels[i + 1] - 2 * pixels[i])
+                     + abs(pixels[i - width] + pixels[i + width] - 2 * pixels[i]))
+    detail = fine / max(1, wide)
+    strength = gradient / len(scene)
+    if detail < 0.36 and strength < 15:
+        return FrameQuality(issue="Too little sharp detail in the scene")
+
+    # A broad, dark, smooth area at the bottom can indicate a dashboard or obstruction.
+    foreground = [y * width + x for y in range(79, 98) for x in range(8, width - 8)]
+    dark_foreground = sum(pixels[i] < 65 for i in foreground) / len(foreground)
+    dark_scene = sum(value < 65 for value in luma) / len(luma)
+    dark_excess = max(0.0, dark_foreground - dark_scene)
+    foreground_texture = sum(abs(pixels[i + 1] - pixels[i]) + abs(pixels[i + width] - pixels[i])
+                             for i in foreground) / len(foreground)
+    if dark_foreground >= 0.78 and dark_excess >= 0.25 and foreground_texture < min(8, strength / 2):
+        return FrameQuality(issue="Dark, low-detail obstruction across the foreground")
+
+    score = 0.55 * min(detail / 0.65, 1) + 0.30 * min(edges / (len(scene) * 0.55), 1) + 0.15 * (1 - dark_excess)
+    return FrameQuality(score)
+
+
+def download_flat_photo(frame):
+    image = download_frame(frame)
+    sample = quality_sample(image)
+    if sample is not None:
+        quality = assess_frame_quality(sample)
+        if quality.issue:
+            raise FrameQualityError(quality.issue)
+    return image
+
+
 def render_panorama(image, yaw):
     try:
         dimensions = subprocess.run(
@@ -828,15 +912,32 @@ def render_panorama(image, yaw):
 
 
 def download_panorama(frame, rng):
-    yaw = rng.choice(PANORAMA_YAWS)
     if frame.panorama_hd_url:
         try:
-            return render_panorama(download_frame(replace(frame, image_url=frame.panorama_hd_url)), yaw)
-        except SourceRateLimited:
+            return choose_panorama_view(download_frame(replace(frame, image_url=frame.panorama_hd_url)), rng)
+        except (SourceRateLimited, FrameQualityError):
             raise
         except SourceError as exc:
             LOG.debug("Panorama %s: trying the smaller asset (%s)", frame.id, exc)
-    return render_panorama(download_frame(frame), yaw)
+    return choose_panorama_view(download_frame(frame), rng)
+
+
+def choose_panorama_view(image, rng):
+    candidates = []
+    for yaw in rng.sample(PANORAMA_YAWS, len(PANORAMA_YAWS)):
+        crop = render_panorama(image, yaw)
+        sample = quality_sample(crop)
+        if sample is None:
+            return crop
+        quality = assess_frame_quality(sample)
+        if quality.issue:
+            LOG.debug("Panorama angle %s skipped (%s)", yaw, quality.issue)
+        else:
+            candidates.append((quality.score, crop))
+    if not candidates:
+        raise FrameQualityError("No panorama angle passed the local quality checks")
+    best_score = max(score for score, _ in candidates)
+    return next(crop for score, crop in candidates if score >= best_score - PANORAMA_SCORE_MARGIN)
 
 
 def panoramax_candidates(region, rng, can_render):
@@ -879,7 +980,7 @@ def choose_panoramax(regions, blocked, recent_regions, rng):
                     panorama_attempts += 1
                     return frame, download_panorama(frame, rng)
                 flat_attempts += 1
-                return frame, download_frame(frame)
+                return frame, download_flat_photo(frame)
             except SourceRateLimited:
                 raise
             except SourceError as exc:
