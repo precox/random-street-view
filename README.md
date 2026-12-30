@@ -38,44 +38,32 @@ Submit changes through a GitHub pull request with a passing Python 3.12 check. [
 
 ### Four photos for manual posting
 
-Attach the JPG and copy the full caption below it, including the links.
+Attach the JPG and copy its two-line caption with the links. The place opens a map when coordinates are available. The bot adds nearby panorama buttons below eligible posts. [Caption and button behavior](OPERATIONS.md#captions)
 
 #### Tokyo
 
 [01-tokyo.jpg](photos/01-tokyo.jpg)
 
-> 📍 Setagaya, Tokyo, Japan · 2024
->
-> The sun has reached the balconies, while the pavement and the construction site are still in shade.
->
-> Photo by Syced. [Source](https://commons.wikimedia.org/wiki/File:Street_views_in_Setagaya-ku.jpg) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) · [View on map](https://www.openstreetmap.org/?mlat=35.633042&mlon=139.661264#map=19/35.633042/139.661264)
+> **[Setagaya, Tokyo, Japan](https://www.openstreetmap.org/?mlat=35.6330420&mlon=139.6612640#map=17/35.6330420/139.6612640)** · 2024\
+> Syced · [Street views in Setagaya-ku (via Wikimedia Commons)](https://commons.wikimedia.org/wiki/File:Street_views_in_Setagaya-ku.jpg) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
 
 #### Lisbon
 
 [02-lisbon.jpg](photos/02-lisbon.jpg)
 
-> 📍 Alfama, Lisbon, Portugal · 2007
->
-> Roof tiles, a cluster of antennas, and a strip of sunlight around the corner.
->
-> Photo by Harshil Shah. [Source](https://commons.wikimedia.org/wiki/File:Lisboa_-_Alfama_street_(1260001837).jpg) · [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/) · [View on map](https://www.openstreetmap.org/?mlat=38.711232&mlon=-9.129467#map=19/38.711232/-9.129467)
+> **[Alfama, Lisbon, Portugal](https://www.openstreetmap.org/?mlat=38.7112320&mlon=-9.1294670#map=17/38.7112320/-9.1294670)** · 2007\
+> Harshil Shah · [Lisboa - Alfama street (1260001837) (via Wikimedia Commons)](https://commons.wikimedia.org/wiki/File:Lisboa_-_Alfama_street_(1260001837).jpg) · [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/)
 
 #### Dakar
 
 [03-dakar.jpg](photos/03-dakar.jpg)
 
-> 📍 Dakar, Senegal
->
-> A whole fleet of wooden figures sits on a rug against the wall, leaving the edge of the pavement clear for passers-by.
->
-> Photo by Leon Petrosyan. [Source](https://commons.wikimedia.org/wiki/File:Senegal.jpg) · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)
+> **Dakar, Senegal**\
+> Leon Petrosyan · [Senegal (via Wikimedia Commons)](https://commons.wikimedia.org/wiki/File:Senegal.jpg) · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)
 
 #### Valparaíso
 
 [04-valparaiso.jpg](photos/04-valparaiso.jpg)
 
-> 📍 Valparaíso, Chile · archival photo
->
-> A person in a hat crosses the street. A line of streetlights follows the slope downhill in the distance.
->
-> Photo by the Bureau of Public Roads, U.S. National Archives. [Source and public domain status in the United States](https://commons.wikimedia.org/wiki/File:Chile_-_34671_-_Street_scene_in_Valparaiso.jpg#Licensing)
+> **Valparaíso, Chile**\
+> Bureau of Public Roads, U.S. National Archives · [Street scene in Valparaíso (via Wikimedia Commons)](https://commons.wikimedia.org/wiki/File:Chile_-_34671_-_Street_scene_in_Valparaiso.jpg) · [Public domain in the United States](https://commons.wikimedia.org/wiki/File:Chile_-_34671_-_Street_scene_in_Valparaiso.jpg#Licensing)
