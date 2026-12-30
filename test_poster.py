@@ -508,6 +508,54 @@ class IntegrationTests(unittest.TestCase):
         page["imageinfo"][0]["extmetadata"]["LicenseUrl"]["value"] = "https://creativecommons.org/licenses/by-nc/4.0/"
         self.assertIsNone(street_sources.read_commons(page, REGION))
 
+    def test_commons_renders_complete_photo_spheres_and_preserves_flat_photos(self):
+        thumbnail = "https://upload.wikimedia.org/street-small.jpg"
+        preview = "https://upload.wikimedia.org/street-3840.jpg"
+        geometry = {
+            "ProjectionType": "equirectangular", "CroppedAreaImageWidthPixels": "12000",
+            "CroppedAreaImageHeightPixels": "6000", "FullPanoWidthPixels": "12000", "FullPanoHeightPixels": "6000",
+        }
+        info = {
+            "mime": "image/jpeg", "thumburl": thumbnail, "url": "https://upload.wikimedia.org/street.jpg",
+            "width": 12000, "height": 6000, "size": street_sources.IMAGE_LIMIT + 1,
+            "metadata": [{"name": name, "value": value} for name, value in geometry.items()],
+            "extmetadata": {"Artist": {"value": "Example"},
+                            "LicenseUrl": {"value": "https://creativecommons.org/licenses/by-sa/4.0/"}},
+        }
+        sphere = {
+            "title": "File:High Street.jpg", "pageid": 1234,
+            "coordinates": [{"lon": 4.1, "lat": 45.1, "primary": True, "globe": "earth"}],
+            "imageinfo": [info],
+        }
+        flat = {**sphere, "pageid": 1235, "imageinfo": [{**info, "metadata": []}]}
+        partial = {**sphere, "imageinfo": [{**info, "metadata": [
+            *info["metadata"], {"name": "CroppedAreaTopPixels", "value": "20"},
+        ]}]}
+        self.assertIsNone(street_sources.read_commons(partial, REGION))
+        self.assertFalse(street_sources.read_commons(flat, REGION).panorama)
+        search = {"query": {"pages": [flat, sphere]}}
+        asset = {"query": {"pages": [{"imageinfo": [{"thumburl": preview}]}]}}
+        with (
+            patch("street_sources.can_render_panorama", return_value=True),
+            patch("street_sources.fetch_json", side_effect=[search, asset]) as request,
+            patch("street_sources.download_frame", return_value=PHOTO) as download,
+            patch("street_sources.render_panorama", return_value=b"perspective JPEG"),
+        ):
+            frame, image = street_sources.choose_commons(REGION, lambda _: False, Random(0))
+        self.assertEqual((frame.id, frame.panorama, image), ("commons:1234", True, b"perspective JPEG"))
+        self.assertEqual(download.call_args.args[0].image_url, preview)
+        search_query = parse_qs(urlsplit(request.call_args_list[0].args[0]).query)
+        self.assertEqual(search_query["colimit"], search_query["ggslimit"])
+        query = parse_qs(urlsplit(request.call_args.args[0]).query)
+        self.assertEqual((query["pageids"], query["iiurlwidth"]), (["1234"], ["3840"]))
+        with (
+            patch("street_sources.can_render_panorama", return_value=False),
+            patch("street_sources.fetch_json", return_value=search),
+            patch("street_sources.download_frame", return_value=PHOTO),
+        ):
+            frame, image = street_sources.choose_commons(REGION, lambda _: False, Random(0))
+        self.assertEqual((frame.id, frame.panorama, image), ("commons:1235", False, PHOTO))
+
     def test_direct_geograph_uses_an_attributed_photo_from_the_requested_area(self):
         item = {
             "guid": "1894941", "title": "SE4339 : Road to Aberford", "author": "Mark Anderson",
@@ -632,7 +680,10 @@ class IntegrationTests(unittest.TestCase):
             "surface_type": "L",
             "geometry": {"type": "Point", "coordinates": [4.1, 45.1]},
             "timestamp": "2025-07-03T03:55:14Z",
-            "_links": {"equirectangular_small": {"href": "https://t1.data.amsterdam.nl/example.jpg"}},
+            "_links": {
+                "equirectangular_small": {"href": "https://t1.data.amsterdam.nl/example.jpg"},
+                "equirectangular_medium": {"href": "https://t1.data.amsterdam.nl/example-medium.jpg"},
+            },
         }
         frame = street_sources.read_amsterdam(item, REGION)
         caption = poster.post_fields(frame)["caption"]
@@ -641,6 +692,27 @@ class IntegrationTests(unittest.TestCase):
             caption,
         )
         self.assertIn('CC BY 4.0</a> · Panorama crop', caption)
+        results = {"_embedded": {"panoramas": [item]}}
+        with (
+            patch("street_sources.can_render_panorama", return_value=True),
+            patch("street_sources.fetch_json", return_value=results),
+            patch("street_sources.fetch", return_value=(PHOTO, "application/octet-stream")) as download,
+            patch("street_sources.render_panorama", return_value=b"perspective JPEG") as render,
+        ):
+            panorama, image = street_sources.choose_amsterdam(REGION, lambda _: False, Random(0))
+        self.assertEqual((panorama.id, panorama.panorama, image), (frame.id, True, b"perspective JPEG"))
+        self.assertEqual(download.call_args.args[0], item["_links"]["equirectangular_medium"]["href"])
+        self.assertIn(render.call_args.args[1], street_sources.PANORAMA_YAWS)
+        with (
+            patch("street_sources.can_render_panorama", return_value=True),
+            patch("street_sources.fetch_json", return_value=results),
+            patch("street_sources.download_frame", return_value=PHOTO) as download,
+            patch("street_sources.render_panorama", side_effect=SourceError("invalid projection")),
+            self.assertLogs("street_sources", "WARNING"),
+        ):
+            self.assertEqual(street_sources.choose_amsterdam(REGION, lambda _: False, Random(0)), (frame, PHOTO))
+        self.assertEqual([call.args[0].image_url for call in download.call_args_list],
+                         [panorama.panorama_hd_url, frame.viewer, frame.image_url])
 
 
 class KartaViewTests(unittest.TestCase):
@@ -675,12 +747,37 @@ class KartaViewTests(unittest.TestCase):
         self.assertIsNone(kartaview.read_frame({**item, "heading": 999}, point, sector).heading)
         for change in (
             {"projection": "SPHERE"}, {"visibility": "private"},
+            {"projection": "SPHERE", "fieldOfView": "180"},
             {"autoImgProcessingResult": "FAILED"},
             {"imageProcUrl": "https://example.com/pr:sharp/wrong-host"},
             {"lat": "-5.0"},
         ):
             with self.subTest(change=change):
                 self.assertIsNone(kartaview.read_frame({**item, **change}, point, sector))
+        sphere = {**item, "id": "1235", "projection": "SPHERE", "fieldOfView": "360"}
+        sphere_payload = {"status": {"apiCode": 600}, "result": {"data": [sphere]}}
+        flat_payload = {"status": {"apiCode": 600}, "result": {"data": [item]}}
+        region = replace(REGION, bbox=(106.84, -6.20, 106.86, -6.18))
+        with (
+            patch("kartaview.can_render_panorama", return_value=True),
+            patch("kartaview.fetch_json", return_value=sphere_payload) as search,
+            patch("street_sources.download_frame", return_value=PHOTO) as download,
+            patch("street_sources.render_panorama", return_value=b"perspective JPEG"),
+        ):
+            panorama, image = kartaview.choose_kartaview_in_area(region, lambda _: False, Random(0))
+        self.assertEqual((panorama.id, panorama.panorama, image), ("kartaview:1235", True, b"perspective JPEG"))
+        self.assertEqual(parse_qs(urlsplit(search.call_args.args[0]).query)["projection"], ["SPHERE"])
+        self.assertEqual(download.call_args.args[0].image_url,
+                         "https://cdn.kartaview.org/pr:sharp/rs:fit:4096:2048/example")
+        with (
+            patch("kartaview.can_render_panorama", return_value=True),
+            patch("kartaview.fetch_json", side_effect=[sphere_payload, flat_payload]) as search,
+            patch("street_sources.download_frame", return_value=PHOTO),
+            patch("street_sources.render_panorama", side_effect=SourceError("invalid projection")),
+            self.assertLogs("street_sources", "WARNING"),
+        ):
+            self.assertEqual(kartaview.choose_kartaview_in_area(region, lambda _: False, Random(0)), (frame, PHOTO))
+        self.assertEqual(parse_qs(urlsplit(search.call_args.args[0]).query)["projection"], ["PLANE"])
 
     def test_recent_sector_is_tried_after_other_covered_areas(self):
         regions = {f"kartaview:{index}:1": {(index, 1)} for index in range(6)}
